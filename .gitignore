@@ -1,0 +1,61 @@
+# ---- build output / binaries ----
+/bin/
+/dist/
+/dist-v3/
+/dist-linux/
+/out/
+/pkg/
+/server/server.exe
+/server/*.exe
+*.exe
+*.dll
+*.sys
+*.so
+*.pdb
+*.lib
+*.a
+*.o
+*.obj
+*.tar.gz
+
+# ---- Rust ----
+/target/
+**/target/
+
+# ---- Android / Gradle ----
+/android/.gradle/
+/android/.cxx/
+/android/local.properties
+/android/**/build/
+/android/app/src/main/jniLibs/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# ---- logs / scratch / local verification ----
+/logs/
+/logs-*/
+*.log
+*.err
+out.txt
+VERIFY-*.md
+HANDOFF.md
+
+# ---- secrets & deployment overrides ----
+/creds
+/deploy/params.iss
+/deploy/.env
+*.pem
+*.key
+*.pfx
+*.reg
+/verify-tmp/
+
+# ---- local editor / tooling state ----
+.idea/
+.vscode/
+.claude/
+*.broken-*
+*.bak-*
+*-backup-*

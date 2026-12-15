@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/proto",
+    "crates/net",
+    "crates/media",
+    "crates/relay-server",
+    "crates/app",
+]
+exclude = ["crates/android-core"]
+
+[workspace.package]
+version = "3.9.25"
+edition = "2021"
+
+[workspace.dependencies]
+anyhow = "1"
+axum = "0.7"
+bincode = "1"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+jpeg-encoder = "0.6"
+lz4_flex = "0.11"
+zune-jpeg = "0.4"
+quinn = "0.11"
+rand = "0.8"
+rcgen = { version = "0.13", features = ["crypto", "ring"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

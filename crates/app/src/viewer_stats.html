@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; user-select: none; -webkit-user-drag: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: transparent; overflow: hidden;
+    pointer-events: none;
+    font-family: "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    font-variant-numeric: tabular-nums;
+  }
+  .hidden { display: none !important; }
+
+  /* ==================== 模式 1：极简通透悬浮卡（对齐 UU 远控右下角） ==================== */
+  .compact {
+    width: 100%;
+    padding: 7px 9px;
+    border-radius: 9px;
+    background: rgba(13, 18, 28, 0.64);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 6px 18px rgba(0, 0, 0, 0.25);
+    color: rgba(248, 250, 252, 0.94);
+    font: 500 10.5px/1.46 "Cascadia Mono", "Microsoft YaHei UI", Consolas, monospace;
+    letter-spacing: 0.1px;
+  }
+  .compact .row { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .compact .dim { color: rgba(203, 213, 225, 0.78); }
+  .compact .ok { color: #4ADE80; font-weight: 600; }
+  .compact .warn { color: #FBBF24; font-weight: 600; }
+  .compact .bad { color: #F87171; font-weight: 600; }
+
+  /* ==================== 模式 2：黑曜玻璃全链路性能详表 ==================== */
+  .pro {
+    width: 100%;
+    padding: 10px 11px 9px;
+    border-radius: 12px;
+    background: rgba(13, 18, 28, 0.84);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 12px 30px rgba(0, 0, 0, 0.38);
+    color: #F1F5F9;
+    font-size: 11px;
+    line-height: 1.38;
+  }
+  .pro-hd {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 7px;
+  }
+  .pro-title {
+    font-size: 11.5px; font-weight: 600; color: #F8FAFC;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .pro-dot {
+    width: 6.5px; height: 6.5px; border-radius: 50%; background: #22C55E;
+    box-shadow: 0 0 0 2.5px rgba(34, 197, 94, 0.24);
+  }
+  .pro-dot.warn { background: #F59E0B; box-shadow: 0 0 0 2.5px rgba(245, 158, 11, 0.24); }
+  .pro-dot.bad { background: #EF4444; box-shadow: 0 0 0 2.5px rgba(239, 68, 68, 0.26); }
+  .diag {
+    font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 99px;
+    background: rgba(34, 197, 94, 0.16); color: #4ADE80;
+    border: 1px solid rgba(34, 197, 94, 0.28);
+  }
+  .diag.warn { background: rgba(245, 158, 11, 0.16); color: #FBBF24; border-color: rgba(245, 158, 11, 0.30); }
+  .diag.bad { background: rgba(239, 68, 68, 0.18); color: #F87171; border-color: rgba(239, 68, 68, 0.32); }
+
+  /* 渐变面积双折线图 */
+  .chart-wrap {
+    position: relative;
+    height: 46px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    margin-bottom: 8px;
+    overflow: hidden;
+  }
+  .chart-svg { width: 100%; height: 100%; display: block; }
+  .chart-legend {
+    position: absolute; top: 4px; left: 7px; right: 7px;
+    display: flex; justify-content: space-between;
+    font: 600 9.5px/1 "Cascadia Mono", Consolas, monospace;
+  }
+  .lg-fps { color: #60A5FA; }
+  .lg-rtt { color: #4ADE80; }
+
+  /* 核心参数网格 */
+  .grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 4px 6px;
+    margin-bottom: 8px;
+  }
+  .kv {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 4px;
+    padding: 3px 6px; border-radius: 5px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.045);
+  }
+  .kv .k { font-size: 10px; color: #94A3B8; white-space: nowrap; }
+  .kv .v {
+    font: 600 10.5px/1.2 "Cascadia Mono", "Microsoft YaHei UI", Consolas, monospace;
+    color: #F8FAFC; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .kv .v.accent { color: #38BDF8; }
+  .kv .v.good { color: #4ADE80; }
+
+  /* 全链路耗时拆解 */
+  .sec-lbl {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 10px; color: #94A3B8; margin-bottom: 4.5px;
+  }
+  .sec-lbl b { font: 600 10px/1 "Cascadia Mono", "Microsoft YaHei UI", Consolas, monospace; color: #E2E8F0; }
+  .pipe-bar {
+    height: 5px; border-radius: 99px; overflow: hidden;
+    background: rgba(255, 255, 255, 0.08);
+    display: flex; gap: 1px; margin-bottom: 6px;
+  }
+  .seg-cap { background: #38BDF8; border-radius: 99px 0 0 99px; }
+  .seg-enc { background: #A78BFA; }
+  .seg-net { background: #22C55E; }
+  .seg-dec { background: #F59E0B; border-radius: 0 99px 99px 0; }
+  .stages {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
+    margin-bottom: 6px;
+  }
+  .st-box {
+    text-align: center; padding: 3.5px 2px; border-radius: 5px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.045);
+  }
+  .st-box .sk { display: block; font-size: 9px; color: #94A3B8; }
+  .st-box .sv {
+    display: block; margin-top: 1.5px;
+    font: 600 10px/1.1 "Cascadia Mono", Consolas, monospace; color: #F8FAFC;
+  }
+  .foot-line {
+    display: flex; justify-content: space-between; align-items: center;
+    padding-top: 5px; border-top: 1px solid rgba(255, 255, 255, 0.08);
+    font: 500 9.5px/1 "Cascadia Mono", "Microsoft YaHei UI", Consolas, monospace;
+    color: #94A3B8;
+  }
+</style>
+</head>
+<body>
+
+<!-- 模式 1：极简卡 -->
+<div class="compact" id="vCompact">
+  <div class="row"><span id="cTime">00:00:00</span><span class="dim">v__UULITE_VER__</span></div>
+  <div id="cProto" class="dim">QUIC P2P</div>
+  <div id="cFps">-- fps</div>
+  <div id="cRate">-- Mbps</div>
+  <div id="cRtt">-- ms</div>
+  <div id="cRes" class="dim">--</div>
+</div>
+
+<!-- 模式 2：黑曜玻璃全链路详表 -->
+<div class="pro hidden" id="vPro">
+  <div class="pro-hd">
+    <span class="pro-title"><i class="pro-dot" id="pDot"></i><span id="pTime">00:00:00</span> · 性能详表</span>
+    <span class="diag" id="pDiag">状态良好</span>
+  </div>
+
+  <div class="chart-wrap">
+    <div class="chart-legend">
+      <span class="lg-fps" id="pLgFps">FPS --</span>
+      <span class="lg-rtt" id="pLgRtt">RTT --ms</span>
+    </div>
+    <svg class="chart-svg" viewBox="0 0 272 46" preserveAspectRatio="none">
+      <defs>
+        <linearGradient id="gFps" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#60A5FA" stop-opacity="0.32"/>
+          <stop offset="100%" stop-color="#60A5FA" stop-opacity="0"/>
+        </linearGradient>
+        <linearGradient id="gRtt" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#4ADE80" stop-opacity="0.22"/>
+          <stop offset="100%" stop-color="#4ADE80" stop-opacity="0"/>
+        </linearGradient>
+      </defs>
+      <line x1="0" y1="22" x2="272" y2="22" stroke="rgba(255,255,255,0.06)" stroke-dasharray="2 3" stroke-width="1"/>
+      <line x1="0" y1="34" x2="272" y2="34" stroke="rgba(255,255,255,0.05)" stroke-dasharray="2 3" stroke-width="1"/>
+      <polygon id="areaFps" fill="url(#gFps)" points="" />
+      <polygon id="areaRtt" fill="url(#gRtt)" points="" />
+      <polyline id="lineFps" fill="none" stroke="#60A5FA" stroke-width="1.5" stroke-linejoin="round" points="" />
+      <polyline id="lineRtt" fill="none" stroke="#4ADE80" stroke-width="1.35" stroke-linejoin="round" points="" />
+    </svg>
+  </div>
+
+  <div class="grid">
+    <div class="kv"><span class="k">画面</span><span class="v" id="pRes">--</span></div>
+    <div class="kv"><span class="k">帧率</span><span class="v good" id="pFps">--</span></div>
+    <div class="kv"><span class="k">码率</span><span class="v" id="pRate">--</span></div>
+    <div class="kv"><span class="k">均帧</span><span class="v" id="pFrame">--</span></div>
+    <div class="kv"><span class="k">编码</span><span class="v" id="pCodec">--</span></div>
+    <div class="kv"><span class="k">色度/Q</span><span class="v accent" id="pChroma">--</span></div>
+    <div class="kv"><span class="k">采集</span><span class="v" id="pCap">--</span></div>
+    <div class="kv"><span class="k">脏/宏块</span><span class="v" id="pTiles">--</span></div>
+  </div>
+
+  <div class="sec-lbl">
+    <span>全链路延迟拆解</span>
+    <b id="pTotal">待机省流 · D3D11</b>
+  </div>
+  <div class="pipe-bar">
+    <div class="seg-cap" id="bCap" style="width:25%"></div>
+    <div class="seg-enc" id="bEnc" style="width:20%"></div>
+    <div class="seg-net" id="bNet" style="width:45%"></div>
+    <div class="seg-dec" id="bDec" style="width:10%"></div>
+  </div>
+  <div class="stages">
+    <div class="st-box"><span class="sk">采集/读回</span><span class="sv" id="sCap">--</span></div>
+    <div class="st-box"><span class="sk">远端编码</span><span class="sv" id="sEnc">--</span></div>
+    <div class="st-box"><span class="sk">RTT/抖动</span><span class="sv" id="sNet">--</span></div>
+    <div class="st-box"><span class="sk">解码/渲染</span><span class="sv" id="sDec">--</span></div>
+  </div>
+
+  <div class="foot-line">
+    <span id="pTransport">QUIC CUBIC · MTU 1100</span>
+    <span>v__UULITE_VER__ · Ctrl+Alt+Shift+S</span>
+  </div>
+</div>
+
+<script>
+const fpsHist = [];
+const rttHist = [];
+const MAX_PTS = 30;
+
+function fmtTime(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  return [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60]
+    .map(n => String(n).padStart(2, "0")).join(":");
+}
+
+function buildChart(arr, maxVal, topPad, h) {
+  if (!arr.length) return { line: "", area: "" };
+  const w = 272;
+  const step = w / Math.max(1, MAX_PTS - 1);
+  const startX = w - (arr.length - 1) * step;
+  const pts = arr.map((v, i) => {
+    const x = (startX + i * step).toFixed(1);
+    const norm = Math.max(0, Math.min(1, v / Math.max(1, maxVal)));
+    const y = (topPad + (1 - norm) * (h - topPad - 3)).toFixed(1);
+    return `${x},${y}`;
+  });
+  const line = pts.join(" ");
+  const firstX = startX.toFixed(1);
+  const lastX = w.toFixed(1);
+  const area = `${firstX},${h} ${line} ${lastX},${h}`;
+  return { line, area };
+}
+
+window.__updateStats = function(s) {
+  const pro = (s.mode === 2);
+  document.getElementById("vCompact").classList.toggle("hidden", pro);
+  document.getElementById("vPro").classList.toggle("hidden", !pro);
+
+  const mbps = ((s.kbps || 0) * 8 / 1024).toFixed(1);
+  const tStr = fmtTime(s.elapsed);
+  const resStr = (s.w > 0 && s.h > 0) ? `${s.w}×${s.h}` : "--";
+  const rttTxt = (s.rtt >= 0 ? s.rtt : "--") + " ms";
+
+  // Compact card
+  document.getElementById("cTime").textContent = tStr;
+  document.getElementById("cProto").textContent = s.link_mode ? `${s.link_mode}` : `QUIC · ${s.codec || "Tile"}`;
+  document.getElementById("cFps").textContent = `${s.fps || 0} fps`;
+  document.getElementById("cRate").textContent = `${mbps} Mbps`;
+  const cRtt = document.getElementById("cRtt");
+  cRtt.textContent = rttTxt;
+  cRtt.className = s.rtt > 120 ? "bad" : (s.rtt > 65 ? "warn" : "ok");
+  document.getElementById("cRes").textContent = resStr;
+
+  fpsHist.push(s.fps || 0);
+  rttHist.push(s.rtt >= 0 ? s.rtt : 0);
+  if (fpsHist.length > MAX_PTS) fpsHist.shift();
+  if (rttHist.length > MAX_PTS) rttHist.shift();
+
+  if (!pro) return;
+
+  // Pro card
+  document.getElementById("pTime").textContent = tStr;
+  document.getElementById("pLgFps").textContent = `FPS ${s.fps || 0}`;
+  document.getElementById("pLgRtt").textContent = `RTT ${s.rtt >= 0 ? s.rtt : "--"}ms`;
+
+  const maxFps = Math.max(60, s.target_fps || 60, ...fpsHist);
+  const maxRtt = Math.max(100, ...rttHist);
+  const cf = buildChart(fpsHist, maxFps, 15, 46);
+  const cr = buildChart(rttHist, maxRtt, 15, 46);
+  document.getElementById("lineFps").setAttribute("points", cf.line);
+  document.getElementById("areaFps").setAttribute("points", cf.area);
+  document.getElementById("lineRtt").setAttribute("points", cr.line);
+  document.getElementById("areaRtt").setAttribute("points", cr.area);
+
+  document.getElementById("pRes").textContent = resStr;
+  document.getElementById("pFps").textContent = `${s.fps || 0}/${s.target_fps || 60}`;
+  document.getElementById("pRate").textContent = `${mbps} Mbps`;
+  const avgKb = s.avg_frame_b > 0 ? (s.avg_frame_b / 1024).toFixed(1) + " KB" : "--";
+  document.getElementById("pFrame").textContent = avgKb;
+  document.getElementById("pCodec").textContent = s.codec_detail || s.codec || "--";
+  const chromaEl = document.getElementById("pChroma");
+  if (s.jpeg_q > 0) {
+    chromaEl.textContent = `${s.chroma_444 ? "4:4:4" : "4:2:0"} Q${s.jpeg_q}`;
+    chromaEl.className = "v " + (s.chroma_444 ? "accent" : "");
+  } else {
+    chromaEl.textContent = s.zero_copy_gpu ? "NV12 GPU" : "4:2:0";
+    chromaEl.className = "v";
+  }
+  document.getElementById("pCap").textContent = s.black_screen_guard
+    ? "GDI 防黑屏"
+    : (s.zero_copy_gpu ? "ZeroCopy" : (s.is_dxgi ? "DXGI 零延迟" : "GDI"));
+  document.getElementById("pTiles").textContent = s.macro_rects > 0
+    ? `${(s.dirty_rects || 0).toFixed(1)} / ${s.macro_rects}`
+    : `${(s.dirty_rects || 0).toFixed(1)} / --`;
+
+  const capMs = (s.acq_ms || 0) + (s.map_ms || 0) + (s.copy_ms || 0);
+  const encMs = s.enc_ms || 0;
+  const netMs = s.rtt >= 0 ? s.rtt : 0;
+  const decMs = (s.dec_ms || 0) + (s.pres_ms || 0);
+  const sum = Math.max(1, capMs + encMs + netMs + decMs);
+  document.getElementById("bCap").style.width = `${Math.max(4, (capMs / sum) * 100).toFixed(1)}%`;
+  document.getElementById("bEnc").style.width = `${Math.max(4, (encMs / sum) * 100).toFixed(1)}%`;
+  document.getElementById("bNet").style.width = `${Math.max(6, (netMs / sum) * 100).toFixed(1)}%`;
+  document.getElementById("bDec").style.width = `${Math.max(4, (decMs / sum) * 100).toFixed(1)}%`;
+
+  document.getElementById("sCap").textContent = `${capMs.toFixed(1)}ms`;
+  document.getElementById("sEnc").textContent = `${encMs.toFixed(1)}ms`;
+  document.getElementById("sNet").textContent = `${s.rtt >= 0 ? s.rtt : "--"}±${Math.round(s.jitter || 0)}`;
+  document.getElementById("sDec").textContent = `${decMs.toFixed(1)}ms`;
+
+  const renTxt = s.d3d ? (s.cas ? "D3D11+CAS" : "D3D11") : "CPU";
+  const idleScreen = (s.fps || 0) === 0 || (s.age_ms || 0) > 2000;
+  document.getElementById("pTotal").textContent = idleScreen
+    ? `画面静止 · ${renTxt}`
+    : `帧龄 ${s.age_ms || 0}ms · ${renTxt}`;
+
+  let diagTxt = "状态良好";
+  let diagCls = "";
+  if (s.rtt > 120 || s.jitter > 35) {
+    diagTxt = "网络延迟波动";
+    diagCls = "bad";
+  } else if (capMs + encMs > 28) {
+    diagTxt = "远端软采瓶颈";
+    diagCls = "warn";
+  } else if (s.kbps > 1100 && s.rtt > 75) {
+    diagTxt = "上行带宽偏紧";
+    diagCls = "warn";
+  } else if (s.privacy) {
+    diagTxt = "隐私屏护盾中";
+    diagCls = "";
+  }
+  const diagEl = document.getElementById("pDiag");
+  diagEl.textContent = diagTxt;
+  diagEl.className = "diag" + (diagCls ? " " + diagCls : "");
+  document.getElementById("pDot").className = "pro-dot" + (diagCls ? " " + diagCls : "");
+  const lnk = s.link_mode || "QUIC BBR";
+  const aud = s.audio_kbps > 0 ? ` · 音频 ${s.audio_kbps}k` : "";
+  document.getElementById("pTransport").textContent =
+    `${lnk} · MTU 1200${aud}${s.privacy ? " · 隐私屏" : ""}`;
+};
+window.addEventListener("contextmenu", e => e.preventDefault());
+window.addEventListener("wheel", e => { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
+if (window.ipc) window.ipc.postMessage("stats_ready");
+</script>
+</body>
+</html>

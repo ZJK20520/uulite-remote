@@ -1,0 +1,19 @@
+* text=auto
+
+# Keep Linux deployment scripts & configs strictly LF
+*.sh        text eol=lf
+*.service   text eol=lf
+*.tmpl      text eol=lf
+Dockerfile  text eol=lf
+*.yml       text eol=lf
+*.yaml      text eol=lf
+
+# Keep Windows installer & PowerShell scripts CRLF
+*.ps1       text eol=crlf
+*.iss       text eol=crlf
+*.isl       text eol=crlf
+
+# Binary assets
+*.png       binary
+*.ico       binary
+*.jpg       binary

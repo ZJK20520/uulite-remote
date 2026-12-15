@@ -1,0 +1,14 @@
+[network_identity]
+network_name = "__ROOM__"
+network_secret = "__SECRET__"
+
+[flags]
+no_tun = true
+multi_thread = true
+console_log_level = "warn"
+
+[[peer]]
+uri = "tcp://__PUBIP__:11010"
+
+[relay_network_whitelist]
+whitelist = ["__ROOM__"]

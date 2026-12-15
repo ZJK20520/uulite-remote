@@ -1,0 +1,89 @@
+name: Release (Windows Client + Linux/Windows Server)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  server-linux:
+    name: Build uu-relay-server (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run server & proto tests
+        run: cargo test -p uu-proto -p uu-relay-server
+      - name: Build uu-relay-server release
+        run: |
+          cargo build --release -p uu-relay-server
+          strip target/release/uu-relay-server
+          mkdir -p dist-linux
+          cp target/release/uu-relay-server dist-linux/
+          tar -czf uu-relay-server-linux-x86_64.tar.gz -C dist-linux uu-relay-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-x86_64
+          path: uu-relay-server-linux-x86_64.tar.gz
+
+  client-windows:
+    name: Build Public Windows Installer + Server EXE
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Ensure MSYS2 MinGW toolchain on PATH
+        shell: pwsh
+        run: |
+          foreach ($mingw in @('C:\msys64\ucrt64\bin', 'C:\msys64\mingw64\bin')) {
+            if (Test-Path "$mingw\gcc.exe") {
+              "$mingw" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              Write-Host "Using MinGW toolchain: $mingw"
+              break
+            }
+          }
+      - name: Build, test & package PUBLIC generic installer (zero hardcoded server)
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File tools\package-v3.ps1 -Mode public
+          Copy-Item dist-v3\uu-relay-server.exe out\uu-relay-server-windows-x86_64.exe -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-bundle
+          path: |
+            out/UULite-v*-Setup.exe
+            out/uu-relay-server-windows-x86_64.exe
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [server-linux, client-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ### 产物说明
+            - **`UULite-v*-Setup.exe`**：Windows 公开通用一键安装包（不含任何内置服务器，开箱支持纯局域网/直连，可在「设置 → 网络与本机」配置自己的服务器或粘贴 `uulite://` 一键导入）。
+            - **`uu-relay-server-linux-x86_64.tar.gz`**：Linux x86_64 自建中心信令服单文件二进制（亦支持 `deploy/docker-compose.yml` 一键 Docker 部署）。
+            - **`uu-relay-server-windows-x86_64.exe`**：Windows 服务端二进制。
+            - **`SHA256SUMS.txt`**：所有产物 SHA-256 校验和。
+          files: |
+            artifacts/*

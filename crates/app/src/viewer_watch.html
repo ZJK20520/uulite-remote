@@ -1,0 +1,595 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; user-select: none; -webkit-user-drag: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: transparent; overflow: hidden;
+    font-family: "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .hidden { display: none !important; }
+  #drawCanvas {
+    position: fixed; inset: 0; width: 100%; height: 100%;
+    display: block; touch-action: none;
+  }
+  body.mode-pan #drawCanvas { cursor: grab; }
+  body.mode-pan.dragging #drawCanvas { cursor: grabbing; }
+  body.mode-pen #drawCanvas { cursor: crosshair; }
+
+  /* 顶部居中悬浮区（观看状态由顶栏负责，底部放置 UU 风格白底工具栏） */
+  .dock-wrap {
+    position: fixed;
+    left: 50%;
+    bottom: 18px;
+    transform: translateX(-50%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    z-index: 20;
+    pointer-events: none;
+  }
+
+  /* 画笔属性悬浮子栏 */
+  .pen-bar {
+    pointer-events: auto;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 11px;
+    border-radius: 11px;
+    background: rgba(255, 255, 255, 0.96);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(15, 23, 42, 0.10);
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.22);
+    animation: dockPop .14s cubic-bezier(.22, 1, .36, 1);
+  }
+  @keyframes dockPop {
+    from { opacity: 0; transform: translateY(6px) scale(.97); }
+  }
+  .sw-row { display: flex; align-items: center; gap: 5px; }
+  .swatch {
+    width: 18px; height: 18px; border-radius: 50%;
+    border: 2px solid rgba(15, 23, 42, 0.14);
+    cursor: pointer; padding: 0;
+    transition: transform .12s, box-shadow .12s;
+  }
+  .swatch:hover { transform: scale(1.12); }
+  .swatch.on {
+    border-color: #1D4ED8;
+    box-shadow: 0 0 0 2px rgba(50, 114, 250, 0.30);
+    transform: scale(1.12);
+  }
+  .sz-btn {
+    width: 24px; height: 24px; border: 1px solid transparent; border-radius: 6px;
+    background: transparent; display: grid; place-items: center; cursor: pointer;
+    transition: background .12s, border-color .12s;
+  }
+  .sz-btn:hover { background: #F1F5F9; }
+  .sz-btn.on { background: #EEF4FF; border-color: #93B8FF; }
+  .sz-btn i { display: block; border-radius: 50%; background: #1E293B; }
+  .pen-sep { width: 1px; height: 16px; background: #E2E8F0; margin: 0 2px; }
+  .chip-btn {
+    height: 25px; padding: 0 8px; border: 1px solid #DCE2EC; border-radius: 7px;
+    background: #F8FAFC; color: #334155; font-size: 11.5px; font-weight: 500;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+    transition: all .12s;
+  }
+  .chip-btn:hover { background: #EDF2FA; border-color: #CBD5E1; color: #0F172A; }
+  .chip-btn.on { background: #EEF4FF; border-color: #7FA9FF; color: #2563EB; font-weight: 600; }
+  .chip-btn.danger:hover { background: #FEF2F2; border-color: #FCA5A5; color: #DC2626; }
+
+  /* UU 风格底部白色悬浮主工具栏 */
+  .watch-dock {
+    pointer-events: auto;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 8px;
+    border-radius: 13px;
+    background: rgba(255, 255, 255, 0.96);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(15, 23, 42, 0.09);
+    box-shadow: 0 10px 30px rgba(15, 23, 42, 0.24), 0 2px 6px rgba(15, 23, 42, 0.08);
+    animation: dockPop .15s cubic-bezier(.22, 1, .36, 1);
+  }
+  .wbtn {
+    position: relative;
+    width: 34px; height: 34px;
+    border: 0; border-radius: 9px;
+    background: transparent; color: #1E293B;
+    display: grid; place-items: center;
+    cursor: pointer;
+    transition: background .13s, color .13s, transform .1s;
+  }
+  .wbtn:hover { background: #F1F5F9; color: #0F172A; }
+  .wbtn:active { transform: scale(.94); }
+  .wbtn.active {
+    background: #3272FA; color: #FFFFFF;
+    box-shadow: 0 3px 10px rgba(50, 114, 250, 0.34);
+  }
+  .wbtn.active:hover { background: #2563EB; color: #FFFFFF; }
+  .wbtn.close-btn:hover { background: #FEE2E2; color: #DC2626; }
+  .wbtn svg {
+    width: 18px; height: 18px; fill: none; stroke: currentColor;
+    stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round;
+  }
+  .wsep { width: 1px; height: 18px; background: #E2E8F0; margin: 0 3px; }
+  .zoom-tag {
+    font: 600 11px/1 "Cascadia Mono", Consolas, monospace;
+    color: #3272FA; background: #EEF4FF;
+    padding: 4px 7px; border-radius: 6px;
+    min-width: 44px; text-align: center;
+  }
+
+  /* 收起后的轻量召唤胶囊 */
+  .dock-mini {
+    pointer-events: auto;
+    height: 28px; padding: 0 13px; border-radius: 99px;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    background: rgba(17, 24, 39, 0.72);
+    backdrop-filter: blur(10px);
+    color: #F8FAFC; font-size: 11.5px; font-weight: 500;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+    transition: background .14s, transform .14s;
+  }
+  .dock-mini:hover { background: rgba(50, 114, 250, 0.92); transform: translateY(-1px); }
+
+  /* 顶部观看模式提示胶囊（pointer-events:none 绝不阻挡顶部画笔绘制） */
+  .watch-top-pill {
+    position: fixed;
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    pointer-events: none;
+    z-index: 10;
+    padding: 6px 16px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.90);
+    border: 1px solid rgba(15, 23, 42, 0.10);
+    box-shadow: 0 6px 20px rgba(15, 23, 42, 0.14);
+    color: #1E293B;
+    font-size: 12.5px;
+    font-weight: 500;
+    letter-spacing: .2px;
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body class="mode-pan">
+<canvas id="drawCanvas"></canvas>
+<div class="watch-top-pill">当前为观看模式，按 Alt + Shift + V 切换</div>
+
+<div class="dock-wrap">
+  <!-- 画笔二级属性栏 -->
+  <div class="pen-bar hidden" id="penBar">
+    <div class="sw-row" id="swatches">
+      <button class="swatch on" data-col="#EF4444" data-argb="4293870660" style="background:#EF4444" title="荧光红"></button>
+      <button class="swatch" data-col="#FACC15" data-argb="4294626325" style="background:#FACC15" title="高亮黄"></button>
+      <button class="swatch" data-col="#3B82F6" data-argb="4282089974" style="background:#3B82F6" title="亮蓝"></button>
+      <button class="swatch" data-col="#22C55E" data-argb="4280468830" style="background:#22C55E" title="翠绿"></button>
+      <button class="swatch" data-col="#FFFFFF" data-argb="4294967295" style="background:#FFFFFF" title="纯白"></button>
+    </div>
+    <span class="pen-sep"></span>
+    <button class="sz-btn" data-w="3" title="细笔触"><i style="width:4px;height:4px"></i></button>
+    <button class="sz-btn on" data-w="6" title="中笔触"><i style="width:7px;height:7px"></i></button>
+    <button class="sz-btn" data-w="10" title="粗笔触"><i style="width:10px;height:10px"></i></button>
+    <span class="pen-sep"></span>
+    <button class="chip-btn on" id="btnFade" title="笔迹 4 秒后自动柔和淡出（关闭则持续保留）">自动淡出</button>
+    <button class="chip-btn on" id="btnSyncRemote" title="将画笔标注同步显示在对方屏幕上（不影响对方点击）">同步到对方</button>
+    <span class="pen-sep"></span>
+    <button class="chip-btn" id="btnUndo" title="撤销上一笔 (Ctrl+Z)">撤销</button>
+    <button class="chip-btn danger" id="btnClear" title="清空全部标注">清空</button>
+  </div>
+
+  <!-- UU 风格底部白色悬浮工具栏 -->
+  <div class="watch-dock" id="watchDock">
+    <button class="wbtn active" id="btnPan" title="拖拽浏览（滚轮缩放，放大后拖拽查看细节）">
+      <svg viewBox="0 0 24 24"><path d="M18 11V6a2 2 0 0 0-4 0v4"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>
+    </button>
+    <button class="wbtn" id="btnPen" title="画笔标注（在观看画面圈画重点）">
+      <svg viewBox="0 0 24 24"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>
+    </button>
+    <span class="wsep"></span>
+    <button class="wbtn" id="btnZoomOut" title="缩小 (-25%)">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7.5"/><path d="m20 20-4.35-4.35M8 11h6"/></svg>
+    </button>
+    <span class="zoom-tag hidden" id="zoomTag">100%</span>
+    <button class="wbtn" id="btnZoomIn" title="放大 (+25%)">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7.5"/><path d="m20 20-4.35-4.35M11 8v6M8 11h6"/></svg>
+    </button>
+    <button class="wbtn" id="btnZoomReset" title="适应窗口 (100%)">
+      <svg viewBox="0 0 24 24"><path d="M4 9V6a2 2 0 0 1 2-2h3M15 4h3a2 2 0 0 1 2 2v3M20 15v3a2 2 0 0 1-2 2h-3M9 20H6a2 2 0 0 1-2-2v-3"/><rect x="8.5" y="10" width="7" height="5" rx="1"/></svg>
+    </button>
+    <span class="wsep"></span>
+    <button class="wbtn close-btn" id="btnHideDock" title="收起观看工具栏">
+      <svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+
+  <!-- 收起后的恢复胶囊 -->
+  <button class="dock-mini hidden" id="dockMini" title="展开画笔与缩放工具栏">
+    <span>画笔 · 缩放</span>
+  </button>
+</div>
+
+<script>
+const canvas = document.getElementById("drawCanvas");
+const ctx = canvas.getContext("2d");
+
+let vp = { vx: 0, vy: 0, vw: 1280, vh: 720, zoom: 1.0, panX: 0.5, panY: 0.5, dpr: 1.0 };
+let mode = "pan"; // "pan" | "pen"
+let penColor = "#EF4444";
+let penArgb = 0xFFEF4444 >>> 0;
+let penWidth = 6;
+let autoFade = true;
+let syncRemote = true;
+
+let strokes = [];
+let activeStroke = null;
+let panDrag = null;
+let rafId = 0;
+
+function sendIpc(obj) {
+  if (window.ipc) window.ipc.postMessage(JSON.stringify(obj));
+}
+
+function resizeCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(1, Math.round(window.innerWidth * dpr));
+  const h = Math.max(1, Math.round(window.innerHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  vp.dpr = dpr;
+  scheduleRender();
+}
+
+function visibleSourceBounds() {
+  const z = Math.max(1.0, Math.min(4.0, vp.zoom || 1.0));
+  const half = 0.5 / z;
+  const cx = Math.max(half, Math.min(1.0 - half, vp.panX ?? 0.5));
+  const cy = Math.max(half, Math.min(1.0 - half, vp.panY ?? 0.5));
+  return { u0: cx - half, v0: cy - half, span: 1.0 / z };
+}
+
+function clientToRemoteNorm(clientX, clientY) {
+  const dpr = vp.dpr || window.devicePixelRatio || 1;
+  const px = clientX * dpr;
+  const py = clientY * dpr;
+  const fx = (px - vp.vx) / Math.max(1, vp.vw);
+  const fy = (py - vp.vy) / Math.max(1, vp.vh);
+  const { u0, v0, span } = visibleSourceBounds();
+  return [
+    Math.max(0, Math.min(1, u0 + fx * span)),
+    Math.max(0, Math.min(1, v0 + fy * span)),
+  ];
+}
+
+function remoteNormToCanvasPx(nx, ny) {
+  const { u0, v0, span } = visibleSourceBounds();
+  return [
+    vp.vx + ((nx - u0) / span) * vp.vw,
+    vp.vy + ((ny - v0) / span) * vp.vh,
+  ];
+}
+
+function strokeAlpha(s, now) {
+  if (!s.fadeMs) return 1.0;
+  const el = now - s.created;
+  if (el >= s.fadeMs) return 0;
+  const tail = Math.min(s.fadeMs, Math.max(400, Math.min(1500, s.fadeMs / 3)));
+  const hold = s.fadeMs - tail;
+  if (el <= hold) return 1.0;
+  return Math.max(0, 1.0 - (el - hold) / tail);
+}
+
+function drawOneStroke(s, alpha) {
+  if (!s.pts.length || alpha <= 0.005) return;
+  const dpr = vp.dpr || 1;
+  const lw = Math.max(2, s.width * dpr * Math.sqrt(vp.zoom || 1));
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  const trace = () => {
+    ctx.beginPath();
+    const p0 = remoteNormToCanvasPx(s.pts[0][0], s.pts[0][1]);
+    ctx.moveTo(p0[0], p0[1]);
+    if (s.pts.length === 1) {
+      ctx.lineTo(p0[0] + 0.1, p0[1] + 0.1);
+    } else {
+      for (let i = 1; i < s.pts.length - 1; i++) {
+        const pi = remoteNormToCanvasPx(s.pts[i][0], s.pts[i][1]);
+        const pn = remoteNormToCanvasPx(s.pts[i + 1][0], s.pts[i + 1][1]);
+        ctx.quadraticCurveTo(pi[0], pi[1], (pi[0] + pn[0]) * 0.5, (pi[1] + pn[1]) * 0.5);
+      }
+      const last = remoteNormToCanvasPx(s.pts[s.pts.length - 1][0], s.pts[s.pts.length - 1][1]);
+      ctx.lineTo(last[0], last[1]);
+    }
+  };
+
+  // Subtle dark outer halo for legibility over bright desktop wallpapers
+  trace();
+  ctx.strokeStyle = "rgba(15, 23, 42, 0.32)";
+  ctx.lineWidth = lw + 2.5 * dpr;
+  ctx.stroke();
+
+  trace();
+  ctx.strokeStyle = s.color;
+  ctx.lineWidth = lw;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function renderFrame() {
+  rafId = 0;
+  const now = performance.now();
+  strokes = strokes.filter(s => !s.fadeMs || (now - s.created) < s.fadeMs);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  for (const s of strokes) {
+    drawOneStroke(s, strokeAlpha(s, now));
+  }
+  if (activeStroke) {
+    drawOneStroke(activeStroke, 1.0);
+  }
+  if (strokes.some(s => s.fadeMs > 0)) {
+    rafId = requestAnimationFrame(renderFrame);
+  }
+}
+
+function scheduleRender() {
+  if (!rafId) rafId = requestAnimationFrame(renderFrame);
+}
+
+function updateZoomUi() {
+  const pct = Math.round((vp.zoom || 1) * 100);
+  const tag = document.getElementById("zoomTag");
+  tag.textContent = `${pct}%`;
+  tag.classList.toggle("hidden", pct <= 100);
+}
+
+function applyZoomPan(nextZoom, nextPanX, nextPanY) {
+  const z = Math.max(1.0, Math.min(4.0, Math.round(nextZoom * 100) / 100));
+  const half = 0.5 / z;
+  const px = z <= 1.001 ? 0.5 : Math.max(half, Math.min(1.0 - half, nextPanX));
+  const py = z <= 1.001 ? 0.5 : Math.max(half, Math.min(1.0 - half, nextPanY));
+  vp.zoom = z;
+  vp.panX = px;
+  vp.panY = py;
+  updateZoomUi();
+  sendIpc({ action: "watch_transform", zoom: z, pan_x: px, pan_y: py });
+  scheduleRender();
+}
+
+function setMode(next) {
+  mode = next;
+  document.body.classList.toggle("mode-pan", mode === "pan");
+  document.body.classList.toggle("mode-pen", mode === "pen");
+  document.getElementById("btnPan").classList.toggle("active", mode === "pan");
+  document.getElementById("btnPen").classList.toggle("active", mode === "pen");
+  document.getElementById("penBar").classList.toggle("hidden", mode !== "pen");
+}
+
+window.__syncWatchViewport = function(next) {
+  if (!next) return;
+  vp = Object.assign(vp, next);
+  resizeCanvas();
+  updateZoomUi();
+  scheduleRender();
+};
+
+window.__clearWatchAnnotations = function() {
+  strokes = [];
+  activeStroke = null;
+  scheduleRender();
+};
+
+// Pointer interactions on canvas
+canvas.addEventListener("pointerdown", e => {
+  if (e.button !== 0) return;
+  canvas.setPointerCapture(e.pointerId);
+  if (mode === "pen") {
+    const pt = clientToRemoteNorm(e.clientX, e.clientY);
+    activeStroke = {
+      pts: [pt],
+      color: penColor,
+      argb: penArgb,
+      width: penWidth,
+      fadeMs: autoFade ? 4200 : 0,
+      created: performance.now(),
+    };
+    scheduleRender();
+  } else {
+    if (vp.zoom > 1.01) {
+      panDrag = { x: e.clientX, y: e.clientY, panX: vp.panX, panY: vp.panY };
+      document.body.classList.add("dragging");
+    }
+  }
+});
+
+canvas.addEventListener("pointermove", e => {
+  if (activeStroke) {
+    const pt = clientToRemoteNorm(e.clientX, e.clientY);
+    const prev = activeStroke.pts[activeStroke.pts.length - 1];
+    const dist = Math.hypot(pt[0] - prev[0], pt[1] - prev[1]);
+    if (dist >= 0.0022 && activeStroke.pts.length < 480) {
+      activeStroke.pts.push(pt);
+      scheduleRender();
+    }
+    return;
+  }
+  if (panDrag) {
+    const dpr = vp.dpr || window.devicePixelRatio || 1;
+    const dx = (e.clientX - panDrag.x) * dpr;
+    const dy = (e.clientY - panDrag.y) * dpr;
+    const span = 1.0 / Math.max(1.0, vp.zoom);
+    const nx = panDrag.panX - (dx / Math.max(1, vp.vw)) * span;
+    const ny = panDrag.panY - (dy / Math.max(1, vp.vh)) * span;
+    applyZoomPan(vp.zoom, nx, ny);
+  }
+});
+
+function finishPointer() {
+  if (activeStroke) {
+    const done = activeStroke;
+    activeStroke = null;
+    done.created = performance.now();
+    strokes.push(done);
+    if (strokes.length > 100) strokes.shift();
+    if (syncRemote) {
+      sendIpc({
+        action: "watch_stroke",
+        points: done.pts,
+        color: done.argb,
+        width: done.width,
+        fade_ms: done.fadeMs,
+      });
+    }
+    scheduleRender();
+  }
+  if (panDrag) {
+    panDrag = null;
+    document.body.classList.remove("dragging");
+  }
+}
+canvas.addEventListener("pointerup", finishPointer);
+canvas.addEventListener("pointercancel", finishPointer);
+
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const step = e.deltaY < 0 ? 0.25 : -0.25;
+  const nextZ = Math.max(1.0, Math.min(4.0, (vp.zoom || 1.0) + step));
+  if (Math.abs(nextZ - vp.zoom) < 0.01) return;
+  const [anchorX, anchorY] = clientToRemoteNorm(e.clientX, e.clientY);
+  const t = nextZ > vp.zoom ? 0.28 : 0.15;
+  const nextPx = vp.panX + (anchorX - vp.panX) * t;
+  const nextPy = vp.panY + (anchorY - vp.panY) * t;
+  applyZoomPan(nextZ, nextPx, nextPy);
+}, { passive: false });
+
+canvas.addEventListener("dblclick", () => {
+  if (mode === "pan") applyZoomPan(1.0, 0.5, 0.5);
+});
+
+// Dock buttons
+document.getElementById("btnPan").onclick = () => setMode("pan");
+document.getElementById("btnPen").onclick = () => setMode(mode === "pen" ? "pan" : "pen");
+document.getElementById("btnZoomOut").onclick = () => applyZoomPan((vp.zoom || 1) - 0.25, vp.panX, vp.panY);
+document.getElementById("btnZoomIn").onclick = () => applyZoomPan((vp.zoom || 1) + 0.25, vp.panX, vp.panY);
+document.getElementById("btnZoomReset").onclick = () => applyZoomPan(1.0, 0.5, 0.5);
+document.getElementById("btnHideDock").onclick = () => {
+  document.getElementById("watchDock").classList.add("hidden");
+  document.getElementById("penBar").classList.add("hidden");
+  document.getElementById("dockMini").classList.remove("hidden");
+};
+document.getElementById("dockMini").onclick = () => {
+  document.getElementById("dockMini").classList.add("hidden");
+  document.getElementById("watchDock").classList.remove("hidden");
+  if (mode === "pen") document.getElementById("penBar").classList.remove("hidden");
+};
+
+// Pen options
+document.querySelectorAll("#swatches .swatch").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll("#swatches .swatch").forEach(x => x.classList.toggle("on", x === btn));
+    penColor = btn.dataset.col;
+    penArgb = Number(btn.dataset.argb) >>> 0;
+  };
+});
+document.querySelectorAll(".sz-btn").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll(".sz-btn").forEach(x => x.classList.toggle("on", x === btn));
+    penWidth = Number(btn.dataset.w) || 6;
+  };
+});
+document.getElementById("btnFade").onclick = function() {
+  autoFade = !autoFade;
+  this.classList.toggle("on", autoFade);
+};
+document.getElementById("btnSyncRemote").onclick = function() {
+  syncRemote = !syncRemote;
+  this.classList.toggle("on", syncRemote);
+};
+document.getElementById("btnUndo").onclick = () => {
+  if (strokes.length) {
+    strokes.pop();
+    scheduleRender();
+  }
+};
+document.getElementById("btnClear").onclick = () => {
+  strokes = [];
+  activeStroke = null;
+  scheduleRender();
+  if (syncRemote) sendIpc({ action: "watch_clear" });
+};
+
+// Keyboard shortcuts passthrough while watch overlay is focused
+window.addEventListener("keydown", e => {
+  const k = (e.key || "").toLowerCase();
+  if (e.altKey && e.shiftKey && !e.ctrlKey && k === "v") {
+    e.preventDefault();
+    sendIpc({ action: "watch_shortcut", key: "toggle_view" });
+    return;
+  }
+  if (e.ctrlKey && e.altKey && e.shiftKey && k === "s") {
+    e.preventDefault();
+    sendIpc({ action: "watch_shortcut", key: "cycle_stats" });
+    return;
+  }
+  if (e.ctrlKey && e.altKey && e.shiftKey && k === "f") {
+    e.preventDefault();
+    sendIpc({ action: "watch_shortcut", key: "fullscreen" });
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && k === "z" && strokes.length) {
+    e.preventDefault();
+    strokes.pop();
+    scheduleRender();
+    return;
+  }
+  if (e.key === "Escape" && mode === "pen") {
+    setMode("pan");
+    return;
+  }
+  if (e.key === "F12" || e.key === "F5" || ((e.ctrlKey || e.metaKey) && ["r","p","s","u","f","+","-","=","0"].includes(k))) {
+    e.preventDefault();
+  }
+});
+if ("__UULITE_LANG__" === "en") {
+  document.documentElement.lang = "en";
+  const pill = document.querySelector(".watch-top-pill");
+  if (pill) pill.textContent = "Watch Mode · Press Alt + Shift + V to switch to Control";
+  const MAP = {
+    "自动淡出": "Auto-fade",
+    "同步投屏": "Sync Host",
+    "撤销": "Undo",
+    "清空": "Clear",
+    "观看工具": "Watch Tools",
+  };
+  const walk = (el) => {
+    for (const node of el.childNodes) {
+      if (node.nodeType === 3) {
+        const raw = node.nodeValue.trim();
+        if (MAP[raw]) node.nodeValue = node.nodeValue.replace(raw, MAP[raw]);
+      } else if (node.nodeType === 1) {
+        walk(node);
+      }
+    }
+  };
+  walk(document.body);
+}
+window.addEventListener("contextmenu", e => e.preventDefault());
+window.addEventListener("resize", resizeCanvas);
+resizeCanvas();
+sendIpc({ action: "watch_ready" });
+</script>
+</body>
+</html>

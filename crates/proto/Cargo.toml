@@ -1,0 +1,12 @@
+[package]
+name = "uu-proto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bincode.workspace = true
+hex.workspace = true
+serde.workspace = true
+sha2.workspace = true
+tokio.workspace = true

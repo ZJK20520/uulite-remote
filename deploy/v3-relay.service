@@ -1,0 +1,20 @@
+[Unit]
+Description=UU Lite v3 Signaling & Coordination Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=uulite
+# 把真实参数放到 /etc/uulite/server.env（chmod 640），避免命令行暴露密钥：
+#   UU_ADDR=0.0.0.0:8090
+#   UU_ROOM=my-room
+#   UU_SECRET=your-strong-secret
+#   UU_ET_PEER=tcp://YOUR_PUBLIC_IP:11010
+#   UU_VPN_PREFIX=10.144.30
+EnvironmentFile=/etc/uulite/server.env
+ExecStart=/opt/uulite/bin/uu-relay-server
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

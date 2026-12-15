@@ -1,0 +1,12 @@
+; 部署参数模板。复制为 deploy\params.iss 后填入这台部署的真实值。
+; deploy\params.iss 已在 .gitignore 里，不会被提交。
+;
+;   Copy-Item deploy\params.iss.example deploy\params.iss
+;
+; UU_SERVER 是中心服务的公网地址；UU_ROOM 是默认房间号；UU_SECRET 是
+; 房间密钥，安装后写入 %ProgramData%\UULite\config.json，所有受控端必须
+; 与中心一致，否则 /pair、/kick 这些内部接口会被 401 拒绝。
+
+#define UU_SERVER "http://YOUR-CENTER-HOST:8090"
+#define UU_ROOM "100001"
+#define UU_SECRET "change-me-per-deployment"

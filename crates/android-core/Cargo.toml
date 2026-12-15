@@ -1,0 +1,26 @@
+[package]
+name = "uu-android-core"
+version = "3.7.3"
+edition = "2021"
+
+[lib]
+name = "uulite_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+jni = "0.21"
+quinn = "0.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+uu-net = { path = "../net" }
+uu-proto = { path = "../proto" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

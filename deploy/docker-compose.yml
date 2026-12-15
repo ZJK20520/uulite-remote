@@ -1,0 +1,51 @@
+# UU Lite v3 自建服务端一键部署（中心信令服 + EasyTier P2P 打洞/中继节点）
+# 用法：
+#   cd deploy
+#   cp .env.example .env
+#   # 编辑 .env，填入你的服务器公网 IP / 域名、房间号、房间密钥
+#   docker compose up -d
+
+services:
+  uu-relay-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: uulite-relay-server
+    restart: unless-stopped
+    environment:
+      UU_ADDR: "0.0.0.0:8090"
+      UU_ROOM: "${UU_ROOM:?请在 .env 设置 UU_ROOM}"
+      UU_SECRET: "${UU_SECRET:?请在 .env 设置 UU_SECRET}"
+      UU_ET_PEER: "tcp://${PUBLIC_IP:?请在 .env 设置 PUBLIC_IP}:${ET_PORT:-11010}"
+      UU_VPN_PREFIX: "${UU_VPN_PREFIX:-10.144.30}"
+      UU_ID_SALT: "${UU_ID_SALT:-uulite-v3}"
+      UU_ALLOW_RELAY: "${UU_ALLOW_RELAY:-true}"
+    ports:
+      - "${CENTER_PORT:-8090}:8090"
+
+  easytier:
+    image: easytier/easytier:v2.6.4
+    container_name: uulite-easytier
+    restart: unless-stopped
+    ports:
+      - "${ET_PORT:-11010}:11010/tcp"
+      - "${ET_PORT:-11010}:11010/udp"
+    command:
+      - "--network-name"
+      - "${UU_ROOM:?请在 .env 设置 UU_ROOM}"
+      - "--network-secret"
+      - "${UU_SECRET:?请在 .env 设置 UU_SECRET}"
+      - "--hostname"
+      - "uulite-relay"
+      - "--ipv4"
+      - "${UU_VPN_PREFIX:-10.144.30}.254"
+      - "--no-tun"
+      - "true"
+      - "-l"
+      - "11010"
+      - "--relay-network-whitelist"
+      - "${UU_ROOM:?请在 .env 设置 UU_ROOM}"
+      - "--multi-thread"
+      - "true"
+      - "--console-log-level"
+      - "warn"

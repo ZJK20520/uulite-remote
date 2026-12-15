@@ -1,0 +1,26 @@
+1 ICON "uulite.ico"
+
+1 VERSIONINFO
+FILEVERSION 3,0,0,0
+PRODUCTVERSION 3,0,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404B0"
+    BEGIN
+      VALUE "CompanyName", "UU Lite"
+      VALUE "FileDescription", "UU Lite Remote Desktop"
+      VALUE "FileVersion", "3.0.0.0"
+      VALUE "InternalName", "uulite.exe"
+      VALUE "OriginalFilename", "uulite.exe"
+      VALUE "ProductName", "UU Lite Remote"
+      VALUE "ProductVersion", "3.0.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0804, 1200
+  END
+END

@@ -1,0 +1,49 @@
+[package]
+name = "uulite"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "uulite"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+hex.workspace = true
+quinn.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+softbuffer = "0.4"
+subtle.workspace = true
+tao = "0.30"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uu-media = { path = "../media" }
+uu-net = { path = "../net" }
+uu-proto = { path = "../proto" }
+wry = "0.47"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Environment",
+    "Win32_System_LibraryLoader",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_StationsAndDesktops",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+winreg = "0.52"
