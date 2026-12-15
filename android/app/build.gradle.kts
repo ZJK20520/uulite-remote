@@ -11,8 +11,10 @@ android {
         applicationId = "com.uulite.remote"
         minSdk = 26
         targetSdk = 34
-        versionCode = 395
-        versionName = "3.9.5"
+        val appVer = (project.findProperty("appVersion") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "3.9.27"
+        val verParts = appVer.split('.').mapNotNull { it.toIntOrNull() }
+        versionCode = if (verParts.size >= 3) verParts[0] * 10000 + verParts[1] * 100 + verParts[2] else 30927
+        versionName = appVer
 
         ndk {
             abiFilters += listOf("arm64-v8a")

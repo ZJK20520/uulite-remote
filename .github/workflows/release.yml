@@ -1,4 +1,4 @@
-name: Release (Windows Client + Linux/Windows Server)
+name: Release (Windows Client + Android APK + Linux/Windows Server)
 
 on:
   push:
@@ -60,9 +60,94 @@ jobs:
             out/UULite-v*-Setup.exe
             out/uu-relay-server-windows-x86_64.exe
 
+  android-apk:
+    name: Build Android Controller APK (arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Locate Android NDK & build Rust JNI core (libuulite_android.so)
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK_DIR="$(ls -d "${SDK}"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$NDK_DIR" ]; then
+            yes | "${SDK}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
+            NDK_DIR="${SDK}/ndk/27.2.12479018"
+          fi
+          NDK_BIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Using Android NDK: ${NDK_DIR}"
+          export CC_aarch64_linux_android="${NDK_BIN}/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="${NDK_BIN}/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="${NDK_BIN}/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_BIN}/aarch64-linux-android26-clang"
+
+          (cd crates/android-core && cargo build --release --target aarch64-linux-android)
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp crates/android-core/target/aarch64-linux-android/release/libuulite_android.so \
+             android/app/src/main/jniLibs/arm64-v8a/libuulite_android.so
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libuulite_android.so
+      - name: Bundle unpacked static EasyTier arm64 sidecar & app icon
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y >/dev/null
+          sudo apt-get install -y --no-install-recommends upx-ucl unzip >/dev/null
+
+          tmp="$(mktemp -d)"
+          curl -fsSL "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-linux-aarch64-v2.6.4.zip" -o "$tmp/et.zip"
+          unzip -oq "$tmp/et.zip" -d "$tmp/x"
+          ET_CORE="$(find "$tmp/x" -name easytier-core -type f | head -n 1)"
+          ET_CLI="$(find "$tmp/x" -name easytier-cli -type f | head -n 1)"
+          # Decompress UPX so Android SELinux never denies execmem
+          upx -d "$ET_CORE" || true
+          upx -d "$ET_CLI" || true
+
+          install -m 0755 "$ET_CORE" android/app/src/main/jniLibs/arm64-v8a/libeasytier_core.so
+          install -m 0755 "$ET_CLI"  android/app/src/main/jniLibs/arm64-v8a/libeasytier_cli.so
+          rm -rf "$tmp"
+
+          for f in libeasytier_core.so libeasytier_cli.so; do
+            p="android/app/src/main/jniLibs/arm64-v8a/$f"
+            readelf -h "$p" | grep -q "AArch64"
+            if readelf -l "$p" | grep -q "INTERP"; then
+              echo "ERROR: $f is dynamically linked!" >&2; exit 1
+            fi
+            if grep -qa "UPX!" "$p"; then
+              echo "ERROR: $f is still UPX compressed!" >&2; exit 1
+            fi
+          done
+
+          mkdir -p android/app/src/main/res/mipmap-xxxhdpi
+          cp crates/app/assets/uulite-icon-256.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          cp crates/app/assets/uulite-icon-256.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+      - name: Assemble Android Release APK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "sdk.dir=${SDK}" > android/local.properties
+          VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          echo "Building Android APK version ${VER}..."
+          (cd android && gradle assembleRelease "-PappVersion=${VER}" --no-daemon)
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/app-release.apk "out/UULite-v${VER}-Android.apk"
+          ls -lh "out/UULite-v${VER}-Android.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-apk
+          path: out/UULite-v*-Android.apk
+
   publish-release:
     name: Publish GitHub Release
-    needs: [server-linux, client-windows]
+    needs: [server-linux, client-windows, android-apk]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -81,7 +166,8 @@ jobs:
           generate_release_notes: true
           body: |
             ### 产物说明
-            - **`UULite-v*-Setup.exe`**：Windows 公开通用一键安装包（不含任何内置服务器，开箱支持纯局域网/直连，可在「设置 → 网络与本机」配置自己的服务器或粘贴 `uulite://` 一键导入）。
+            - **`UULite-v*-Setup.exe`**：Windows 公开通用一键安装包（不含任何内置服务器，开箱支持纯局域网/直连，可在「偏好与安全设置 → 网络与本机」配置自己的服务器或粘贴 `uulite://` 一键导入）。
+            - **`UULite-v*-Android.apk`**：Android 手机主控端安装包（`arm64-v8a`，Rust QUIC JNI + MediaCodec 硬解，支持 `uulite://` 一键导入配置）。
             - **`uu-relay-server-linux-x86_64.tar.gz`**：Linux x86_64 自建中心信令服单文件二进制（亦支持 `deploy/docker-compose.yml` 一键 Docker 部署）。
             - **`uu-relay-server-windows-x86_64.exe`**：Windows 服务端二进制。
             - **`SHA256SUMS.txt`**：所有产物 SHA-256 校验和。

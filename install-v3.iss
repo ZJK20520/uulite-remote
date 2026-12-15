@@ -4,7 +4,7 @@
 ;   2. 私有预配版（deploy\params.iss 存在且未传 /DUU_PUBLIC=1）：输出 UULite-v3-Setup-Private.exe，供个人自用双击即连。
 
 #ifndef UU_VER
-  #define UU_VER "3.9.26"
+  #define UU_VER "3.9.27"
 #endif
 
 #ifdef UU_PUBLIC
