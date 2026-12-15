@@ -5641,12 +5641,17 @@ async fn quic_client_loop(
     host_clip_files_capable.store(false, Ordering::Release);
     host_drag_capable.store(false, Ordering::Release);
     let host_bulk_uni_capable = Arc::new(AtomicBool::new(false));
+    let host_fast_ack_capable = Arc::new(AtomicBool::new(false));
+    let rtt_ms = Arc::new(AtomicU64::new(RTT_UNMEASURED));
+    let rtt_jitter_x10 = Arc::new(AtomicU32::new(0));
+    let last_ctrl_rx_us = Arc::new(AtomicU64::new(now_us()));
     let bulk_uploading = Arc::new(AtomicBool::new(false));
     let bulk_up_wr = bulk_uploading.clone();
     let (legacy_bulk_tx, mut legacy_bulk_rx) = mpsc::unbounded_channel::<ControlMsg>();
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut writer_stop = stop_rx.clone();
     let conn_wr = conn.clone();
+    let fast_ack_wr = host_fast_ack_capable.clone();
     let writer_handle = tokio::spawn(async move {
         let mut ack_rx = ack_rx_shared.lock().await;
         let mut ctrl_rx = ctrl_rx_shared.lock().await;
@@ -5673,6 +5678,7 @@ async fn quic_client_loop(
                 return;
             }
         }
+        let mut trailing_ack: Option<(u64, tokio::time::Instant)> = None;
         loop {
             tokio::select! {
                 biased;
@@ -5681,6 +5687,11 @@ async fn quic_client_loop(
                 }
                 ctrl = ctrl_rx.recv() => {
                     let Some(msg) = ctrl else { break; };
+                    if matches!(msg, ControlMsg::RequestKeyframe)
+                        && fast_ack_wr.load(Ordering::Acquire)
+                    {
+                        let _ = conn_wr.send_datagram(vec![b'U', b'I'].into());
+                    }
                     if write_frame(&mut send, &msg).await.is_err() {
                         break;
                     }
@@ -5692,10 +5703,37 @@ async fn quic_client_loop(
                         while let Ok(ControlMsg::FrameAck { seq: next }) = ack_rx.try_recv() {
                             seq = seq.max(next);
                         }
+                        if fast_ack_wr.load(Ordering::Acquire) {
+                            let mut pkt = [0u8; 10];
+                            pkt[0] = b'U';
+                            pkt[1] = b'K';
+                            pkt[2..10].copy_from_slice(&seq.to_le_bytes());
+                            let _ = conn_wr.send_datagram(pkt.to_vec().into());
+                            trailing_ack =
+                                Some((seq, tokio::time::Instant::now() + Duration::from_millis(24)));
+                            continue;
+                        }
                         msg = ControlMsg::FrameAck { seq };
                     }
                     if write_frame(&mut send, &msg).await.is_err() {
                         break;
+                    }
+                }
+                _ = async {
+                    if let Some((_, deadline)) = trailing_ack {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Some((seq, _)) = trailing_ack.take() {
+                        if fast_ack_wr.load(Ordering::Acquire) {
+                            let mut pkt = [0u8; 10];
+                            pkt[0] = b'U';
+                            pkt[1] = b'K';
+                            pkt[2..10].copy_from_slice(&seq.to_le_bytes());
+                            let _ = conn_wr.send_datagram(pkt.to_vec().into());
+                        }
                     }
                 }
                 bulk = legacy_bulk_rx.recv() => {
@@ -5769,12 +5807,13 @@ async fn quic_client_loop(
                 let _ = conn_cap.send_datagram(uu_proto::fec::CAP_PROBE_V2.to_vec().into());
                 let _ = conn_cap.send_datagram(uu_proto::fec::FEC_CAP_PROBE.to_vec().into());
                 let _ = conn_cap.send_datagram(uu_proto::fec::DRAG_CAP_PROBE.to_vec().into());
+                let _ = conn_cap.send_datagram(uu_proto::fec::FAST_ACK_CAP_PROBE.to_vec().into());
             }
         });
     }
 
-    // Audio + Remote-Cursor + RS-FEC Video datagram receiver task
-    // (zero-HoL-blocking `UF` RS-FEC video shards, `UA` stereo ADPCM, `UC` cursor & `UFC3`/`UFC2` echo).
+    // Audio + Remote-Cursor + RS-FEC Video + UDP Pong datagram receiver task
+    // (zero-HoL-blocking `UF` RS-FEC video shards, `UA` stereo ADPCM, `UC` cursor, `UP` pong & capability echoes).
     let (fec_dg_tx, mut fec_dg_rx) = mpsc::channel::<Vec<u8>>(512);
     let conn_dgram = conn.clone();
     let audio_rx_player = audio_player.clone();
@@ -5782,8 +5821,14 @@ async fn quic_client_loop(
     let clip_files_dg = host_clip_files_capable.clone();
     let drag_cap_dg = host_drag_capable.clone();
     let bulk_uni_dg = host_bulk_uni_capable.clone();
+    let fast_ack_dg = host_fast_ack_capable.clone();
+    let rtt_dg = rtt_ms.clone();
+    let jit_dg = rtt_jitter_x10.clone();
+    let ctrl_rx_dg = last_ctrl_rx_us.clone();
     let mut audio_stop = stop_rx.clone();
     tokio::spawn(async move {
+        let mut prev_udp_rtt: Option<u64> = None;
+        let mut udp_jitter_ema: f32 = 0.0;
         loop {
             tokio::select! {
                 _ = audio_stop.changed() => {
@@ -5803,6 +5848,28 @@ async fn quic_client_loop(
                                 }
                             } else if bytes.as_ref() == uu_proto::fec::DRAG_CAP_PROBE {
                                 drag_cap_dg.store(true, Ordering::Release);
+                            } else if bytes.as_ref() == uu_proto::fec::FAST_ACK_CAP_PROBE {
+                                if !fast_ack_dg.swap(true, Ordering::AcqRel) {
+                                    info!("viewer: host confirmed v3.9.29 Zero-HoL FrameAck/Ping/IDR Datagrams (UFK1)");
+                                }
+                            } else if bytes.len() == 10 && bytes[0] == b'U' && bytes[1] == b'P' {
+                                let ts_us = u64::from_le_bytes([
+                                    bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                                    bytes[8], bytes[9],
+                                ]);
+                                let now = now_us();
+                                ctrl_rx_dg.store(now, Ordering::Relaxed);
+                                let delta_ms = now.saturating_sub(ts_us) / 1000;
+                                if let Some(prev) = prev_udp_rtt {
+                                    let diff = prev.abs_diff(delta_ms) as f32;
+                                    udp_jitter_ema = udp_jitter_ema * 0.72 + diff * 0.28;
+                                    jit_dg.store(
+                                        (udp_jitter_ema * 10.0).round() as u32,
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                                prev_udp_rtt = Some(delta_ms);
+                                rtt_dg.store(delta_ms, Ordering::Relaxed);
                             } else if bytes.len() > uu_proto::fec::FEC_HEADER_LEN
                                 && bytes[0..2] == uu_proto::fec::FEC_MAGIC
                             {
@@ -5832,9 +5899,10 @@ async fn quic_client_loop(
     });
 
     // Periodic RTT Ping probe (every 1s for smooth sparkline & jitter tracking).
-    let rtt_ms = Arc::new(AtomicU64::new(RTT_UNMEASURED));
-    let rtt_jitter_x10 = Arc::new(AtomicU32::new(0));
+    // Uses zero-HoL `UP` datagram when host supports `UFK1` so RTT reflects real UDP link latency.
     let ping_tx = ctrl_tx.clone();
+    let conn_ping = conn.clone();
+    let fast_ack_ping = host_fast_ack_capable.clone();
     let mut ping_stop = stop_rx.clone();
     tokio::spawn(async move {
         let mut iv = tokio::time::interval(Duration::from_secs(1));
@@ -5844,8 +5912,15 @@ async fn quic_client_loop(
                     if *ping_stop.borrow() { break; }
                 }
                 _ = iv.tick() => {
-                    if ping_tx
-                        .send(ControlMsg::Ping { ts_us: now_us() })
+                    let ts = now_us();
+                    if fast_ack_ping.load(Ordering::Acquire) {
+                        let mut pkt = [0u8; 10];
+                        pkt[0] = b'U';
+                        pkt[1] = b'P';
+                        pkt[2..10].copy_from_slice(&ts.to_le_bytes());
+                        let _ = conn_ping.send_datagram(pkt.to_vec().into());
+                    } else if ping_tx
+                        .send(ControlMsg::Ping { ts_us: ts })
                         .is_err()
                     {
                         break;
@@ -5857,7 +5932,6 @@ async fn quic_client_loop(
 
     // Inbound control reader (ClipboardText, ClipboardImage, DisplayList, CursorShape, Pong, HostTelemetry, PrivacyScreenState, Reject, File transfer).
     let latest_host_tel = Arc::new(Mutex::new(HostTelemetry::default()));
-    let last_ctrl_rx_us = Arc::new(AtomicU64::new(now_us()));
     let mid_session_reject: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let mid_reject_in = mid_session_reject.clone();
     let conn_in = conn.clone();

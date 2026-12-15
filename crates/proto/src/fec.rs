@@ -43,6 +43,12 @@ pub const CAP_PROBE_V3: &[u8] = b"UFC3";
 /// datagrams while a mouse button is held. Older hosts ignore it, so the viewer keeps drag
 /// moves on the reliable control stream for backward compatibility.
 pub const DRAG_CAP_PROBE: &[u8] = b"UDRG";
+/// v3.9.29+ bidirectional capability probe: host echoes `UFK1` and accepts zero-HoL QUIC
+/// datagrams for cumulative `FrameAck` (`b"UK" + seq_u64_le`), raw UDP `Ping/Pong`
+/// (`b"UP" + ts_us_u64_le`), and instant IDR recovery (`b"UI"`). Removing 60Hz `FrameAck`
+/// traffic from the reliable control stream prevents 10% reverse UDP loss from HoL-blocking
+/// user clicks, keyboard presses, or the host's in-flight video credit window.
+pub const FAST_ACK_CAP_PROBE: &[u8] = b"UFK1";
 pub const FEC_HEADER_LEN: usize = 18;
 pub const MAX_DATA_SHARDS: usize = 128;
 pub const MAX_PARITY_SHARDS: usize = 64;

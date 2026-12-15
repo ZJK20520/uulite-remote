@@ -916,7 +916,11 @@ fn compute_max_in_flight(min_rtt_ms: u64, cur_rtt_ms: u64, fps: u32) -> u64 {
     let base_overhead = if rtt >= 16 { 28 } else { 22 };
     let jitter_allowance = cur.saturating_sub(rtt).min(32);
     let loop_ms = rtt + base_overhead + jitter_allowance;
-    let cap = if fps <= 65 { 7 } else { 14 };
+    let cap = if fps <= 65 {
+        if rtt >= 50 { 8 } else { 7 }
+    } else {
+        14
+    };
     ((loop_ms * fps + 999) / 1000).clamp(3, cap)
 }
 
@@ -2119,10 +2123,9 @@ async fn handle_connection(
     let vid_sid = session_id;
     let vid_init_kbps = pipe.init_kbps;
     // QSV ignores runtime bitrate changes and needs a ~1.2s whole-pipeline rebuild to apply a
-    // new one. For a 14M-initialized WAN session, keep that bitrate fixed: ABR still reports
-    // telemetry/credit state but never drags QSV down or triggers a rebuild mid-session.
-    let vid_hold_qsv_bitrate =
-        pipe.backend == EncoderBackend::QuickSync && pipe.init_kbps >= 14_000;
+    // new one: keep QSV bitrate steady during normal ABR ticks instead of spamming ineffective
+    // `SetStreamParams` updates every 500ms (still honors explicit HUD changes & severe congestion).
+    let vid_hold_qsv_bitrate = pipe.backend == EncoderBackend::QuickSync;
     let peer_fec_capable = Arc::new(AtomicBool::new(false));
     let vid_fec_capable = peer_fec_capable.clone();
     let vid_recent_loss = sub_recent_loss.clone();
@@ -2185,6 +2188,7 @@ async fn handle_connection(
         let mut fec_loss_pct: u32 = 0;
         let mut fec_loss_streak: u8 = 0;
         let mut fec_clean_ticks: u32 = 0;
+        let mut fec_bloat_streak: u8 = 0;
         let mut log_fec_frames: u64 = 0;
         let init_qstats = conn_vid.stats();
         let mut prev_lost_pkts = init_qstats.path.lost_packets;
@@ -2195,6 +2199,7 @@ async fn handle_connection(
         let mut log_q_ms_max: u64 = 0;
         let mut first_seq_seen = false;
         let mut reliable_barrier_seq: u64 = 0;
+        let mut last_reliable_seq: u64 = 0;
         let mut in_flight_wait_ms: u64 = 0;
         let mut in_flight = InFlightSeqWindow::default();
         loop {
@@ -2305,6 +2310,12 @@ async fn handle_connection(
                 let el_ms = abr_el.as_millis().max(1) as u64;
                 let tx_kbps = ((abr_bytes.saturating_mul(8)) / el_ms) as u32;
                 let rtt_infl = cur_rtt_ms.saturating_sub(min_rtt_ms);
+                let queue_thresh = if min_rtt_ms < 25 {
+                    14
+                } else {
+                    (min_rtt_ms * 35 / 100).clamp(22, 36)
+                };
+                let cong_rtt_thresh = queue_thresh.saturating_add(12);
                 let real_loss = lost_delta >= 2 && (lost_delta >= 4 || loss_pct >= 2);
                 // Smooth loss EMA (fast attack on cross-ISP drops, gradual decay on clean ticks).
                 if loss_pct > 0 {
@@ -2312,48 +2323,63 @@ async fn handle_connection(
                 } else {
                     loss_pct_ema *= 0.78;
                 }
-                // Distinguish TRUE bandwidth congestion (queue inflation >= 18ms or extreme >= 28% collapse)
-                // from flat-RTT cross-ISP evening random UDP drops (e.g. Mobile<->Telecom 12-20% loss @ 56ms).
-                let congestion_loss = real_loss && (rtt_infl >= 18 || loss_pct >= 28);
+                // Distinguish TRUE bandwidth congestion (baseline-scaled queue inflation or >=30% collapse)
+                // from cross-ISP evening random UDP drops (e.g. Mobile<->Telecom 10-20% loss @ 60-80ms).
+                let congestion_loss = real_loss && (rtt_infl >= cong_rtt_thresh || loss_pct >= 30);
                 let random_isp_loss = real_loss && !congestion_loss;
 
-                // Engage adaptive GF(256) RS-FEC over QUIC Datagrams ONLY during sustained (>= 2 ticks)
-                // flat-RTT random cross-ISP UDP loss >= 8%! On 0-7% links (including EasyTier P2P),
-                // Quinn's paced 4ms-ACK reliable stream already sustains 60fps @ 16Mbps with 0 microbursts,
-                // whereas unpaced datagram bursts over EasyTier inflate RTT (43->119ms) and cause 1s stalls.
-                // Immediately disable FEC if RTT inflates >= 22ms (never pile parity onto a queued link).
+                // Engage adaptive GF(256) RS-FEC over paced QUIC Datagrams whenever real UDP loss >= 4%.
+                // CRITICAL: Do NOT kill FEC on a +22ms jitter bump! On a 10% loss link, turning FEC off
+                // dumps 11-packet 2K frames onto the reliable QUIC stream where 69% of frames stall 1-3 RTTs,
+                // which inflates RTT further and creates a permanent reliable-stream HoL death spiral!
+                // Only back off FEC if extreme sustained queue bloat (>= queue_thresh + 55ms for >= 2s) persists.
                 if vid_fec_capable.load(Ordering::Acquire) {
-                    if rtt_infl >= 22 || congestion_loss {
+                    let extreme_bloat = fec_loss_pct >= 4
+                        && rtt_infl >= queue_thresh.saturating_add(55)
+                        && abr_frames >= 2;
+                    if extreme_bloat {
+                        fec_bloat_streak = fec_bloat_streak.saturating_add(1);
+                    } else {
+                        fec_bloat_streak = 0;
+                    }
+                    if fec_bloat_streak >= 4 {
                         fec_loss_streak = 0;
                         fec_loss_pct = 0;
                         fec_clean_ticks = 0;
-                    } else if random_isp_loss && loss_pct >= 8 && lost_delta >= 6 {
+                        fec_bloat_streak = 0;
+                    } else if (loss_pct >= 4 && lost_delta >= 3) || loss_pct_ema >= 4.0 {
                         fec_loss_streak = fec_loss_streak.saturating_add(1);
                         fec_clean_ticks = 0;
-                        if fec_loss_streak >= 2 {
-                            let target_p = (loss_pct_ema.round() as u32)
-                                .max(loss_pct.min(30) as u32)
-                                .clamp(8, 30);
+                        let fast_trigger = loss_pct >= 8 && lost_delta >= 5;
+                        if fec_loss_pct >= 4 || fast_trigger || fec_loss_streak >= 2 {
+                            let was_off = fec_loss_pct < 4;
+                            let target_p = (loss_pct_ema.ceil() as u32)
+                                .max(loss_pct.min(28) as u32)
+                                .clamp(6, 28);
                             fec_loss_pct = target_p;
+                            if was_off && last_reliable_seq > *ack_rx.borrow() {
+                                reliable_barrier_seq = reliable_barrier_seq.max(last_reliable_seq);
+                            }
                         }
                     } else {
                         fec_loss_streak = 0;
                         if fec_loss_pct > 0 {
                             fec_clean_ticks = fec_clean_ticks.saturating_add(1);
-                            if fec_clean_ticks >= 6 || loss_pct_ema < 4.0 {
+                            if fec_clean_ticks >= 8 || loss_pct_ema < 2.0 {
                                 fec_loss_pct = 0;
                                 fec_clean_ticks = 0;
                             } else {
-                                fec_loss_pct = (loss_pct_ema.round() as u32).clamp(8, fec_loss_pct);
+                                fec_loss_pct = (loss_pct_ema.ceil() as u32).clamp(6, fec_loss_pct);
                             }
                         }
                     }
                 } else {
                     fec_loss_streak = 0;
                     fec_loss_pct = 0;
+                    fec_bloat_streak = 0;
                 }
                 vid_recent_loss.store(
-                    fec_loss_pct >= 8 || loss_pct >= 2 || lost_delta >= 4,
+                    fec_loss_pct >= 4 || loss_pct >= 2 || lost_delta >= 4,
                     Ordering::Relaxed,
                 );
                 // Detect true uplink saturation via credit-window backpressure (`in_flight_wait_ms`):
@@ -2361,11 +2387,6 @@ async fn handle_connection(
                 // before standing bufferbloat adds 100ms+ of mouse-to-photon lag.
                 let backpressure_congested = in_flight_wait_ms >= 80 && abr_frames >= 3;
                 let backpressure_busy = in_flight_wait_ms >= 20;
-                let queue_thresh = if min_rtt_ms < 25 {
-                    14
-                } else {
-                    (min_rtt_ms * 35 / 100).clamp(22, 36)
-                };
                 let raw_queue = rtt_infl >= queue_thresh && abr_frames >= 2;
                 if raw_queue {
                     queue_streak = queue_streak.saturating_add(1);
@@ -2429,10 +2450,10 @@ async fn handle_connection(
                     let mut next_kbps = live_kbps;
                     if vid_hold_qsv_bitrate {
                         // Intel QuickSync ignores runtime SetValue and needs a ~1.2s full rebuild
-                        // to change bitrate: hold steady at 14M during clean/mild links so ABR never
-                        // triggers spurious rebuilds, while STILL honoring explicit HUD overrides,
-                        // multi-viewer `watcher_ceil` coordination, and sustained (>=2s) severe congestion!
-                        let qsv_target_ceil = cap_kbps.min(14_000);
+                        // to change bitrate: hold steady at the initialized target ceiling during
+                        // normal ticks, while STILL honoring explicit HUD overrides, multi-viewer
+                        // `watcher_ceil` coordination, and sustained (>=2s) severe congestion!
+                        let qsv_target_ceil = cap_kbps.min(vid_init_kbps.max(5_500).min(14_000));
                         if cap_kbps != last_cap_kbps {
                             last_cap_kbps = cap_kbps;
                             safe_ceil_kbps = cap_kbps;
@@ -2512,7 +2533,7 @@ async fn handle_connection(
                         // When RS-FEC parity is active, reserve exact binomial-sigma parity headroom
                         // so total wire bitrate (video + FEC) stays safely inside the link ceiling
                         // without tripping cross-ISP UDP burst policers.
-                        let fec_overhead_pct = if fec_loss_pct >= 8 {
+                        let fec_overhead_pct = if fec_loss_pct >= 4 {
                             (uu_proto::fec::fec_parity_shards(12, fec_loss_pct, false) as u32)
                                 .saturating_mul(100)
                                 / 12
@@ -2703,16 +2724,17 @@ async fn handle_connection(
             // is `awaiting_idr`, and leave a permanent seq gap right after the IDR arrives —
             // causing a catastrophic 3 FPS infinite IDR storm!
             let cur_acked_seq = *ack_rx.borrow();
-            if fec_loss_pct < 8 || (reliable_barrier_seq > 0 && cur_acked_seq >= reliable_barrier_seq) {
+            if fec_loss_pct < 4 || (reliable_barrier_seq > 0 && cur_acked_seq >= reliable_barrier_seq) {
                 reliable_barrier_seq = 0;
             }
-            // NEVER blast large frames (>32KB) or IDR keyframes as unpaced QUIC datagrams (a 100KB
-            // datagram burst floods EasyTier's UDP buffer -> 120ms RTT spike + tail drop!).
-            // Keyframes & large frames always ride the paced reliable stream with `reliable_barrier_seq`.
-            let can_use_fec = fec_loss_pct >= 8
+            // Send BOTH P-frames (<= 48 KB) and moderate IDR keyframes (<= 72 KB) over smoothly paced
+            // GF(256) RS-FEC QUIC datagrams whenever link loss >= 4%, eliminating reliable-stream HoL
+            // stalls and `reliable_barrier_seq` hiccups. Oversized >72KB keyframes still ride the
+            // paced reliable stream with `reliable_barrier_seq`.
+            let max_fec_bytes = if pkt.keyframe { 73_728 } else { 49_152 };
+            let can_use_fec = fec_loss_pct >= 4
                 && reliable_barrier_seq == 0
-                && !pkt.keyframe
-                && pkt.data.len() <= 32_768;
+                && pkt.data.len() <= max_fec_bytes;
             let mut sent_via_fec = false;
             if can_use_fec {
                 if let Some(max_dg) = conn_vid.max_datagram_size().map(|m| m.min(1020)) {
@@ -2720,29 +2742,28 @@ async fn handle_connection(
                         uu_proto::fec::encode_fec_datagrams(&pkt, max_dg, fec_loss_pct)
                     {
                         let n = dgrams.len();
-                        let batches: usize = if max_spread.is_zero() || n <= 8 {
+                        let frame_ms = (1000 / cur_fps.max(15)) as u64;
+                        let batches: usize = if max_spread.is_zero() || n <= 4 {
                             1
-                        } else if n <= 18 {
-                            2
                         } else {
-                            3
+                            n.div_ceil(4).clamp(2, 6)
                         };
                         let batch_sz = n.div_ceil(batches);
                         let total_spread_ms = if pkt.keyframe {
-                            (max_spread.as_millis() as u64).min(10)
+                            (frame_ms * 85 / 100).clamp(10, 22)
                         } else {
-                            (max_spread.as_millis() as u64).min(4)
+                            (frame_ms * 55 / 100).clamp(5, 14)
                         };
-                        let step_ms = if batches > 1 {
-                            (total_spread_ms / (batches - 1) as u64).max(1)
+                        let step_us = if batches > 1 {
+                            ((total_spread_ms * 1000) / (batches - 1) as u64).max(1_000)
                         } else {
                             0
                         };
                         let start = tokio::time::Instant::now();
                         let mut all_ok = true;
                         for (b_idx, chunk) in dgrams.chunks(batch_sz).enumerate() {
-                            if b_idx > 0 && step_ms > 0 {
-                                let target = start + Duration::from_millis(step_ms * (b_idx as u64));
+                            if b_idx > 0 && step_us > 0 {
+                                let target = start + Duration::from_micros(step_us * (b_idx as u64));
                                 if target > tokio::time::Instant::now() {
                                     tokio::time::sleep_until(target).await;
                                 }
@@ -2765,8 +2786,8 @@ async fn handle_connection(
                 }
             }
             if !sent_via_fec {
-                if fec_loss_pct >= 8
-                    && (reliable_barrier_seq == 0 || pkt.keyframe || pkt.data.len() > 32_768)
+                if fec_loss_pct >= 4
+                    && (reliable_barrier_seq == 0 || pkt.keyframe || pkt.data.len() > max_fec_bytes)
                 {
                     reliable_barrier_seq = pkt.seq;
                 }
@@ -2776,6 +2797,7 @@ async fn handle_connection(
                 {
                     break;
                 }
+                last_reliable_seq = pkt.seq;
             }
             in_flight.on_sent(pkt.seq);
         }
@@ -2785,17 +2807,22 @@ async fn handle_connection(
     // datagrams arriving right after `MouseButton(down)` NEVER teleport the cursor mid-drag.
     let buttons_held_mask = Arc::new(AtomicU8::new(0));
 
-    // Zero-HoL QUIC datagram receiver for mouse moves (`UM`) and FPS deltas (`UR`):
+    // Zero-HoL QUIC datagram receiver for capability probes, cumulative FrameAck (`UK`),
+    // raw UDP Ping/Pong (`UP`), instant IDR requests (`UI`), and mouse moves (`UM`/`UD`/`UR`):
     // ALWAYS spawned so live Watch->Control upgrade works seamlessly, while STRICTLY dropping
-    // every single datagram whenever `session_is_controller == false`!
+    // mouse input datagrams whenever `session_is_controller == false`!
     {
         let conn_dg = conn.clone();
         let dg_agent_tx = pipe.agent_cmd_tx.clone();
+        let dg_local_idr = pipe.local_force_idr.clone();
         let dg_svc = cfg.service_mode;
         let dg_ctrl = session_is_controller.clone();
         let dg_held = buttons_held_mask.clone();
         let dg_fec = peer_fec_capable.clone();
         let dg_clip_files = peer_clip_files_capable.clone();
+        let dg_ack_tx = ack_tx.clone();
+        let dg_acked_seq = sub_acked_seq.clone();
+        let dg_hub = hub.clone();
         let dg_sid = session_id;
         let mut dg_cancel = cancel_tx.subscribe();
         tokio::spawn(async move {
@@ -2832,8 +2859,52 @@ async fn handle_connection(
                             }
                             continue;
                         }
-                        if bytes.as_ref() == uu_proto::fec::DRAG_CAP_PROBE {
+                        if bytes.as_ref() == uu_proto::fec::DRAG_CAP_PROBE
+                            || bytes.as_ref() == uu_proto::fec::FAST_ACK_CAP_PROBE
+                        {
                             let _ = conn_dg.send_datagram(bytes.clone());
+                            continue;
+                        }
+                        // Zero-HoL cumulative FrameAck (`UK`) & raw UDP Ping/Pong (`UP`) & fast IDR (`UI`)
+                        // apply to BOTH controllers and watchers so 10% reverse UDP loss never stalls
+                        // the reliable control stream or the host's in-flight video credit window.
+                        if bytes.len() == 10 && bytes[0] == b'U' && bytes[1] == b'K' {
+                            let seq = u64::from_le_bytes([
+                                bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                                bytes[8], bytes[9],
+                            ]);
+                            let advanced = dg_ack_tx.send_if_modified(|cur| {
+                                if seq > *cur {
+                                    *cur = seq;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if advanced {
+                                dg_acked_seq.store(seq, Ordering::Release);
+                                if let Some(ref tx) = dg_agent_tx {
+                                    let permit = dg_hub.state.lock().await.effective_permit();
+                                    let _ = tx.send(ControlMsg::FrameAck { seq: permit });
+                                }
+                            }
+                            continue;
+                        }
+                        if bytes.len() == 10 && bytes[0] == b'U' && bytes[1] == b'P' {
+                            let _ = conn_dg.send_datagram(bytes.clone());
+                            continue;
+                        }
+                        if bytes.len() == 2 && bytes[0] == b'U' && bytes[1] == b'I' {
+                            let mut st = dg_hub.state.lock().await;
+                            if st.last_idr_req.elapsed() >= Duration::from_millis(250) {
+                                st.last_idr_req = Instant::now();
+                                drop(st);
+                                if let Some(ref tx) = dg_agent_tx {
+                                    let _ = tx.send(ControlMsg::RequestKeyframe);
+                                } else {
+                                    dg_local_idr.store(true, Ordering::Release);
+                                }
+                            }
                             continue;
                         }
                         if !dg_ctrl.load(Ordering::Acquire) {
@@ -3787,8 +3858,8 @@ mod tests {
         assert_eq!(compute_max_in_flight(48, 48, 144), 11);
         // A 20ms RTT inflation expands the window to 6 so fps stays stable under jitter.
         assert_eq!(compute_max_in_flight(48, 68, 60), 6);
-        // High-latency WAN (90ms RTT @ 60fps): capped safely at 7 frames (14 at 144fps).
-        assert_eq!(compute_max_in_flight(90, 90, 60), 7);
+        // High-latency WAN (90ms RTT @ 60fps): capped safely at 8 frames (14 at 144fps).
+        assert_eq!(compute_max_in_flight(90, 90, 60), 8);
         assert_eq!(compute_max_in_flight(90, 90, 144), 14);
     }
 

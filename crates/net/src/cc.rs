@@ -66,6 +66,7 @@ pub struct RealtimeVideoCc {
     cur_bucket_min_rtt: Duration,
     prev_bucket_min_rtt: Duration,
     bucket_started: Instant,
+    last_min_rtt: Duration,
     last_rtt_infl: Duration,
     ca_bytes_acked: u64,
 }
@@ -84,6 +85,7 @@ impl RealtimeVideoCc {
             cur_bucket_min_rtt: Duration::from_secs(10),
             prev_bucket_min_rtt: Duration::from_secs(10),
             bucket_started: now,
+            last_min_rtt: Duration::from_millis(35),
             last_rtt_infl: Duration::ZERO,
             ca_bytes_acked: 0,
         }
@@ -91,25 +93,24 @@ impl RealtimeVideoCc {
 
     #[inline]
     fn min_window(&self) -> u64 {
-        (18 * self.current_mtu).max(20 * 1024)
+        (28 * self.current_mtu).max(32 * 1024)
     }
 
-    /// Floor preserved when packet loss occurs with FLAT RTT (`last_rtt_infl < 16ms`),
-    /// characteristic of cross-ISP evening UDP QoS random drops (10-20% loss, zero queueing).
-    /// 64 KB @ 56ms RTT sustains ~9 Mbps so 2K HEVC + RS-FEC stays silky smooth without bufferbloat.
+    /// Floor preserved when packet loss occurs without severe router queue buildup
+    /// (`last_rtt_infl < trim_thresh`), characteristic of cross-ISP evening UDP QoS random drops
+    /// (10-15% loss @ 60-80ms RTT). 80 KB @ 74ms RTT sustains ~8.6 Mbps so 60fps 2K HEVC + RS-FEC
+    /// keeps flowing smoothly without ever collapsing into the 20 KB / 240 KB/s starvation trap!
     #[inline]
     fn random_loss_floor(&self) -> u64 {
-        (58 * self.current_mtu).max(64 * 1024)
+        (72 * self.current_mtu).max(80 * 1024)
     }
 
     /// Floor preserved for zero-loss delay-only trims (`rtt_infl >= trim_thresh` with 0 packet loss).
-    /// EasyTier P2P / cross-ISP links naturally jitter ±12-20ms around 60-85ms RTT; trimming all the
-    /// way down to 20 KB hard-caps throughput to `20 KB / 65ms = 313 KB/s` (14fps @ 2K HEVC) and adds
-    /// 140ms+ frame tail delay! Holding a 60 KB floor sustains ~7.5 Mbps (full 60fps HEVC) while still
-    /// capping queue growth cleanly; true congested packet loss can still back off down to `min_window`.
+    /// EasyTier P2P / cross-ISP links naturally jitter ±12-20ms around 60-85ms RTT; holding a 72 KB
+    /// floor sustains ~7.8-9.5 Mbps (full 60fps HEVC) while still capping queue growth cleanly.
     #[inline]
     fn delay_trim_floor(&self) -> u64 {
-        (54 * self.current_mtu).max(60 * 1024)
+        (64 * self.current_mtu).max(72 * 1024)
     }
 
     #[inline]
@@ -158,6 +159,7 @@ impl RealtimeVideoCc {
     ) {
         let min_rtt = self.update_min_rtt(now, smoothed.min(min_sample));
         let rtt_infl = smoothed.saturating_sub(min_rtt);
+        self.last_min_rtt = min_rtt;
         self.last_rtt_infl = rtt_infl;
 
         // Do not grow window for packets sent before the latest loss recovery event.
@@ -208,14 +210,15 @@ impl RealtimeVideoCc {
             let gain = (bytes * 3 / 4).max(1);
             self.window = (self.window + gain).min(self.config.max_window);
         } else {
-            // Congestion avoidance: +1 MTU per window ACKed (slightly faster below 96KB for snappy recovery).
+            // Congestion avoidance: +1 MTU per window ACKed (faster below 96KB so transient WAN/P2P
+            // loss dips climb back up to full 60fps headroom within ~1s instead of stalling!).
             self.ca_bytes_acked = self.ca_bytes_acked.saturating_add(bytes);
-            let denom = if self.window < 96 * 1024 {
-                (self.window / 2).max(self.current_mtu)
+            let denom = if self.window < self.config.recover_floor {
+                (self.window / 3).max(self.current_mtu)
             } else {
                 self.window.max(self.current_mtu)
             };
-            if self.ca_bytes_acked >= denom {
+            while self.ca_bytes_acked >= denom {
                 self.ca_bytes_acked -= denom;
                 self.window = (self.window + self.current_mtu).min(self.config.max_window);
             }
@@ -252,21 +255,23 @@ impl Controller for RealtimeVideoCc {
         self.recovery_start_time = Some(now);
         self.ca_bytes_acked = 0;
 
+        let (_hold_thresh, trim_thresh) = Self::delay_thresholds(self.last_min_rtt);
         if is_persistent_congestion {
             self.window = (self.window * 55 / 100)
                 .max(self.persistent_min_window())
                 .min(self.window);
             self.ssthresh = self.window;
-        } else if self.last_rtt_infl >= Duration::from_millis(16) {
-            // Genuine router queue congestion (RTT inflated + loss): standard protective backoff.
+        } else if self.last_rtt_infl >= trim_thresh {
+            // Genuine router queue congestion (RTT inflated >= baseline-scaled trim_thresh + loss):
+            // protective backoff down to `min_window` (32 KB floor prevents total 240 KB/s starvation).
             self.window = (self.window * 82 / 100)
                 .max(self.min_window())
                 .min(self.window);
             self.ssthresh = self.window;
         } else {
-            // Non-congestion random ISP UDP QoS drop (flat RTT, empty router queue):
-            // gently damp instead of collapsing cwnd to 20KB so FEC + 2K HEVC keeps flowing!
-            self.window = (self.window * 94 / 100)
+            // Non-congestion random ISP UDP QoS drop (RTT within normal baseline jitter):
+            // gently damp while preserving `random_loss_floor` (80 KB) so 60fps 2K HEVC + RS-FEC keeps flowing!
+            self.window = (self.window * 96 / 100)
                 .max(self.random_loss_floor())
                 .min(self.window);
             self.ssthresh = self.window;
@@ -337,7 +342,7 @@ mod tests {
             t += Duration::from_millis(60);
         }
         assert!(
-            cc.window() >= 20 * 1024 && cc.window() < 50 * 1024,
+            cc.window() >= 32 * 1024 && cc.window() < 55 * 1024,
             "congested loss window out of expected backoff range: {}",
             cc.window()
         );
@@ -381,7 +386,7 @@ mod tests {
             Duration::from_millis(48),
         );
         assert!(
-            cc.window() < before_trim && cc.window() >= 60 * 1024,
+            cc.window() < before_trim && cc.window() >= 72 * 1024,
             "delay-gradient trim out of range: before={before_trim} after={}",
             cc.window()
         );
@@ -436,8 +441,39 @@ mod tests {
             }
         }
         assert!(
-            cc.window() >= 60 * 1024,
-            "EasyTier zero-loss jitter crushed cwnd below 60KB floor: {} bytes",
+            cc.window() >= 72 * 1024,
+            "EasyTier zero-loss jitter crushed cwnd below 72KB floor: {} bytes",
+            cc.window()
+        );
+    }
+
+    #[test]
+    fn test_realtime_cc_survives_10pct_cross_isp_loss_on_easytier_74ms() {
+        // Reproduces live DESKTOP-56HMF1D trace: 74ms baseline EasyTier P2P RTT, ±22ms jitter
+        // (74..96ms), and continuous 10% cross-ISP UDP loss (~1 loss event every RTT).
+        // `cwnd` MUST stay >= 80 KB (~8.6 Mbps @ 74ms) so 60fps 2K HEVC + RS-FEC never collapses!
+        let t0 = Instant::now();
+        let cfg = Arc::new(RealtimeVideoCcConfig::default());
+        let mut cc = RealtimeVideoCc::new(cfg, t0, 1100);
+        let mut t = t0;
+        let samples_ms = [74u64, 86, 94, 78, 91, 82, 95, 76, 88, 79];
+        for _ in 0..5 {
+            for &ms in &samples_ms {
+                t += Duration::from_millis(80);
+                cc.on_ack_sample(
+                    t,
+                    t - Duration::from_millis(ms),
+                    16_384,
+                    false,
+                    Duration::from_millis(ms),
+                    Duration::from_millis(74),
+                );
+                cc.on_congestion_event(t + Duration::from_millis(5), t, false, 2200);
+            }
+        }
+        assert!(
+            cc.window() >= 80 * 1024,
+            "10% cross-ISP loss on 74ms EasyTier collapsed cwnd below 80KB: {} bytes",
             cc.window()
         );
     }

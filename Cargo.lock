@@ -3795,7 +3795,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uu-media"
-version = "3.9.28"
+version = "3.9.29"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3811,7 +3811,7 @@ dependencies = [
 
 [[package]]
 name = "uu-net"
-version = "3.9.28"
+version = "3.9.29"
 dependencies = [
  "anyhow",
  "quinn",
@@ -3827,7 +3827,7 @@ dependencies = [
 
 [[package]]
 name = "uu-proto"
-version = "3.9.28"
+version = "3.9.29"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3839,7 +3839,7 @@ dependencies = [
 
 [[package]]
 name = "uu-relay-server"
-version = "3.9.28"
+version = "3.9.29"
 dependencies = [
  "axum",
  "clap",
@@ -3857,7 +3857,7 @@ dependencies = [
 
 [[package]]
 name = "uulite"
-version = "3.9.28"
+version = "3.9.29"
 dependencies = [
  "anyhow",
  "axum",
