@@ -1,86 +1,202 @@
-# UU Lite v3 — 纯 Rust 原生低延迟开源远程桌面
+<div align="center">
 
-一款轻量、可自建、零会员费的 **Windows（被控 + 主控）+ Android（主控）** 开源远程桌面套件，采用 **纯 Rust + DXGI + D3D11 + Media Foundation + QUIC（RealtimeVideoCc + 自适应 RS-FEC）** 构建。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/banner-light.png" />
+  <img alt="UU Lite v3 — Pure-Rust Ultra-Low-Latency Open-Source Remote Desktop" src="docs/banner-light.png" width="100%" />
+</picture>
 
-> **开源无绑定 & 隐私安全设计**
-> - 公开安装包**不含任何内置私人服务器或默认后门密码**，所有连接配置完全由用户自主掌控。
-> - 可**零服务器在局域网 / 公网 IPv6 / Tailscale 下直接使用**，也支持 **1 分钟 Docker Compose** 或 Linux 一键脚本部署私有信令与 P2P 节点（支持 `UU_ALLOW_RELAY=false` 纯 P2P 零流量中继模式）。
-> - 默认启用**退出防静默被控保护**：彻底退出托盘客户端后自动拒绝外部连接（并在列表准确同步离线态），仅当用户在设置中显式开启「无人值守」时才允许后台常驻被控。
+<br />
+
+<p>
+  <a href="https://github.com/ZJK20520/uulite-remote/releases/latest">
+    <img src="https://img.shields.io/github/v/release/ZJK20520/uulite-remote?style=flat-square&logo=github&color=2563EB&label=Release" alt="Latest Release" />
+  </a>
+  <a href="https://github.com/ZJK20520/uulite-remote/actions/workflows/release.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/ZJK20520/uulite-remote/release.yml?style=flat-square&logo=githubactions&label=Build" alt="Build Status" />
+  </a>
+  <a href="https://github.com/ZJK20520/uulite-remote/stargazers">
+    <img src="https://img.shields.io/github/stars/ZJK20520/uulite-remote?style=flat-square&color=EAB308&label=STARS" alt="Stars" />
+  </a>
+  <a href="https://github.com/ZJK20520/uulite-remote/network/members">
+    <img src="https://img.shields.io/github/forks/ZJK20520/uulite-remote?style=flat-square&color=22C55E&label=FORKS" alt="Forks" />
+  </a>
+  <a href="https://github.com/ZJK20520/uulite-remote/issues">
+    <img src="https://img.shields.io/github/issues/ZJK20520/uulite-remote?style=flat-square&color=0EA5E9&label=ISSUES" alt="Issues" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/github/license/ZJK20520/uulite-remote?style=flat-square&color=E11D48&label=LICENSE" alt="MIT License" />
+  </a>
+</p>
+
+<p>
+  <img src="https://img.shields.io/badge/Rust-2021-orange?style=flat-square&logo=rust" alt="Rust" />
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?style=flat-square&logo=windows" alt="Windows" />
+  <img src="https://img.shields.io/badge/Android-arm64%20Controller-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android" />
+  <img src="https://img.shields.io/badge/Server-Linux%20%2F%20Docker-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker" />
+</p>
+
+<p>
+  <a href="#-声明--declarations">📌 声明</a> ·
+  <a href="#-核心特性--features">✨ 核心特性</a> ·
+  <a href="#-技术架构--architecture">📐 技术架构</a> ·
+  <a href="#-快速上手--quick-start">🚀 快速上手</a> ·
+  <a href="#-自建服务端--self-hosted-server">🖥️ 自建服务端</a> ·
+  <a href="#-从源码构建--build-from-source">🛠️ 源码构建</a>
+</p>
+
+</div>
 
 ---
 
-## 核心特性
+## 👋 Here is UU Lite v3 — 一款纯粹的开源低延迟远控
 
-### 1. 超低延迟全链路视频与传输
-- **零拷贝 GPU 硬件编解码管线**：`DXGI Desktop Duplication → D3D11VideoProcessor (BGRA→NV12) → Media Foundation 硬件异步编码 (NVENC / AMD AMF / Intel QSV)`，支持 **H.265 (HEVC)** 与 **H.264**，无独显环境自动回退多核脏区 TileJpeg。
-- **双显卡笔记本（Optimus / 核显+独显）自动桥接**：当显示器挂在核显而独显负责编码时，自动通过 `CrossGpuBridge` 稳定完成跨 GPU 帧传输与硬编。
-- **自研实时视频拥塞控制（`RealtimeVideoCc`）+ 自适应 RS-FEC**：专为高动态游戏/桌面流设计的无排队拥塞控制与前向纠错；公网/跨地区高丢包环境下自动动态调节码率，避免视频卡死与慢动作堆积。
-- **零队头阻塞交互通道**：
-  - `QUIC Datagram` 高频鼠标轨迹与点击直达，`UDRG` 独立无阻塞长按拖拽通道，修复拖动卡顿与丢失。
-  - **独立低优先级文件通道（`UFC3`）**：剪贴板复制文件（`CF_HDROP`）与窗口拖拽传文件走独立限速流，大文件传输绝不阻塞画面与键鼠。
-  - 远控端 D3D11 `SetMaximumFrameLatency(1)` + `ALLOW_TEARING` 渲染，内置 **Lanczos + AMD CAS 锐化着色器**，跨分辨率缩放（如 1080p ↔ 2K）依然清晰锐利。
+**UU Lite v3** 是一款轻量、可自建、零会员费、无广告的开源远程桌面套件（支持 **Windows 主控/被控** 与 **Android 手机主控**），完全基于 **纯 Rust + DXGI + D3D11 + Media Foundation + QUIC（RealtimeVideoCc + 自适应 RS-FEC）** 从底层原生构建。
 
-### 2. 游戏、多屏与协作体验
-- **多显示器一键热切**：远控顶栏标签页实时切换远端多块屏幕，支持跨屏负坐标精确映射。
-- **控制 / 观看双模式 + 观看画笔标注**：支持多人同时观看、严格防双控互斥（至多 1 台主控 + 多台观看）；观看模式内置实时激光/画笔标注，并可随时调整画质/帧率/编码器。
-- **游戏与输入法友好**：
-  - 默认原生分辨率不破坏全屏游戏；支持 FPS 相对鼠标锁定（`Ctrl+Alt+G`）、系统组合键透传（`Win` / `Alt+Tab`）、XInput → ViGEmBus 虚拟手柄透传。
-  - 远控窗口聚焦时自动抑制本机输入法弹窗（IME Suppression），避免打字冲突。
-  - WASAPI 低延迟立体声音频，支持静音与音量持久化记忆。
-- **安全与隐私**：
-  - 独立访问 PIN 密码、被控端可收起悬浮控制条（支持一键强制断开）、自定义防窥隐私屏壁纸、远端锁屏 / 重启 / 关机 / `Ctrl+Alt+Del`、局域网 Wake-on-LAN 唤醒。
-
-### 3. 现代原生桌面端 & Android 手机主控端
-- **Windows 客户端（WebView2 + Win32 原生渲染）**：浅色 / 黑曜深色一键切换、自定义液态玻璃/普通壁纸、自动抓取远端真实桌面壁纸（原生壁纸与 Wallpaper Engine 静态/场景/视频壁纸）、远端完整硬件与链路面板、中英文双语、一键 `uulite://` 配置分享与导入、系统托盘常驻。
-- **Android 手机主控端（Rust QUIC JNI + Kotlin MediaCodec）**：原生硬解高帧率画面、手势触控/鼠标模式切换、实体 PC 虚拟键盘面板、观看模式画笔、竖屏主页 + 横屏远控自适应、`uulite://` 扫码/粘贴一键导入配置。
+> 无论是局域网 `<1ms` 丝滑直连、公网 IPv6 / P2P 跨地区高帧率游戏远控，还是自建 1 核 1G VPS 全程纯 P2P 零流量中继，UU Lite 都把控制权与隐私彻底交还给你自己。
 
 ---
 
-## 快速上手（三种组网方式）
+## 📌 声明 | Declarations
+
+> [!IMPORTANT]
+> **请严格在合法授权范围内使用本软件**
+> - 本项目仅用于个人设备管理、远程开发办公及已获设备所有者明确授权的远程协助场景，严禁用于任何未经授权的远程侵入、监控或违反法律法规的用途。
+> - **开源无绑定承诺**：公开版安装包（`UULite-v*-Setup.exe`）**不含任何写死的私人服务器、远控后门或默认密码**，零服务器即可在局域网 / IPv6 / Tailscale 下直接使用。
+> - **退出防静默被控保护**：默认情况下，彻底退出托盘客户端后后台服务会自动拒绝所有外部连接并同步离线状态；仅当你在「偏好与安全设置」中主动开启「无人值守」时才允许后台常驻被控。
+> - 第三方组件声明（含 EasyTier `LGPL-3.0` 独立进程调用与 Microsoft Edge WebView2 Runtime）详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
+## ✨ 核心特性 | Features
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>⚡ 零拷贝 GPU 硬件管线</h3>
+      <ul>
+        <li><b>全链路 VRAM 零拷贝</b>：<code>DXGI Desktop Duplication → D3D11VideoProcessor (BGRA→NV12) → Media Foundation 硬件异步编码</code>（支持 <b>NVIDIA NVENC / AMD AMF / Intel QSV</b>），优先 <b>H.265 (HEVC)</b> 与 H.264，无独显自动回退多核脏区 TileJpeg。</li>
+        <li><b>双显卡笔记本自动桥接</b>：针对核显输出 + 独显编码的 Optimus 笔记本内置 <code>CrossGpuBridge</code>，无缝稳定跨卡硬编。</li>
+        <li><b>跨分辨率清晰锐化</b>：远控端 D3D11 <code>ALLOW_TEARING</code> 零缓冲直出，内置 <b>Lanczos + AMD CAS</b> 锐化着色器，1080p ↔ 2K 缩放不发糊。</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🌐 为公网与高动态优化的传输层</h3>
+      <ul>
+        <li><b><code>RealtimeVideoCc</code> 实时视频拥塞控制</b>：专为桌面与游戏视频流设计，避免高丢包/波动下的队列堆积与慢动作卡死。</li>
+        <li><b>自适应 RS-FEC 前向纠错</b>：仅在持续高丢包场景动态开启纠错冗余，平衡弱网抗丢包与带宽开销。</li>
+        <li><b>多通道隔离零队头阻塞</b>：高频鼠标走 <code>QUIC Datagram</code>，长按拖拽走独立 <code>UDRG</code> 通道，剪贴板传文件（<code>CF_HDROP</code>）与拖拽传文件走限速低优 <code>UFC3</code> 流，传大文件不卡画面。</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🎮 游戏、多屏与协作体验</h3>
+      <ul>
+        <li><b>多屏实时热切</b>：顶栏标签页一键切换远端多块显示器，支持异形/负坐标多屏精确映射。</li>
+        <li><b>主控互斥 + 多人观看 + 观看画笔</b>：防呆防双控（至多 1 台主控 + 多台同时观看），观看模式支持实时画笔标注并可自由切换画质/帧率。</li>
+        <li><b>沉浸操控与输入法防冲突</b>：默认原生分辨率防游戏崩溃、FPS 相对鼠标锁（<code>Ctrl+Alt+G</code>）、<code>Win/Alt+Tab</code> 透传、ViGEmBus 虚拟手柄、WASAPI 低延迟音频（音量记忆）、聚焦自动抑制本机 IME 弹窗。</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🎨 现代原生 UI & Android 主控端</h3>
+      <ul>
+        <li><b>Windows 现代双主题界面</b>：浅色 / 黑曜深色一键切换、自定义液态玻璃/普通壁纸、自动抓取远端真实壁纸（支持原生壁纸与 Wallpaper Engine 静态/场景/视频壁纸）、完整远端硬件与链路面板、中英文切换、系统托盘常驻。</li>
+        <li><b>防窥与安全</b>：自定义隐私屏壁纸、独立访问 PIN、被控端可收起悬浮控制条（随时一键断开）、局域网 Wake-on-LAN、<code>uulite://</code> 一键导入导出配置。</li>
+        <li><b>Android 手机主控端</b>：Rust QUIC JNI + Kotlin MediaCodec 硬解、触控/鼠标模式、实体 PC 虚拟键盘、观看画笔、竖屏主页 + 横屏远控自适应。</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 📐 技术架构 | Architecture
+
+```mermaid
+flowchart LR
+    subgraph Client["主控端 · Windows (D3D11) / Android (MediaCodec)"]
+        UI["主界面 & 远控窗口<br/>Lanczos+CAS / 虚拟键盘 / 画笔"]
+        QCli["QUIC 传输引擎<br/>RealtimeVideoCc + RS-FEC"]
+        UI <--> QCli
+    end
+
+    subgraph Net["直连优先 · 纯 P2P 可选"]
+        LAN["局域网物理网卡直连 (&lt;1ms)"]
+        V6["公网 IPv6 UDP 直连"]
+        ET["EasyTier NAT 打洞<br/>(UU_ALLOW_RELAY=false 可禁中继)"]
+        SIG["uu-relay-server<br/>轻量 Rust 信令与房间鉴权"]
+    end
+
+    subgraph Host["被控端 · Windows 10/11"]
+        QSrv["UULiteService<br/>Session-1 托盘在线守护"]
+        Pipe["DXGI 抓屏 → CrossGpuBridge<br/>→ NVENC / AMF / QSV 硬编"]
+        IO["键鼠 / UDRG / IME / WASAPI<br/>UFC3 文件流 / 隐私屏"]
+        QSrv <--> Pipe
+        QSrv <--> IO
+    end
+
+    QCli <--> LAN <--> QSrv
+    QCli <--> V6 <--> QSrv
+    QCli <--> ET <--> QSrv
+    QCli -. 信令发现 .-> SIG
+    QSrv -. 心跳注册 .-> SIG
+```
+
+---
+
+## 🚀 快速上手 | Quick Start
+
+前往 [**GitHub Releases**](https://github.com/ZJK20520/uulite-remote/releases/latest) 下载最新版 **`UULite-v*-Setup.exe`**，按需选择任意一种组网方式：
 
 ### 方式 1：纯局域网（零服务器，开箱即用）
-1. 前往 [GitHub Releases](https://github.com/ZJK20520/uulite-remote/releases) 下载最新 `UULite-v*-Setup.exe` 并在两台 Windows 电脑上安装。
-2. 打开客户端进入 **偏好与安全设置 → 网络与本机**，保持「中心服务器地址」留空，设置相同的**房间号**与**房间共享密钥**并保存。
-3. 同局域网设备会在几秒内自动出现在左侧「我的设备」列表，直接享受 `<1ms` 物理网卡局域网直连（自动绕过代理/TUN 虚拟网卡）。
+1. 在两台 Windows 电脑上安装公开版安装包。
+2. 进入 **偏好与安全设置 → 网络与本机**，保持「中心服务器地址」留空，将**房间号**与**房间共享密钥**设为一致并保存。
+3. 同局域网设备会在数秒内自动出现在「我的设备」列表中，自动绕过代理/TUN 虚拟网卡，直享 `<1ms` 物理网卡直连。
 
 ### 方式 2：公网 IPv6 / Tailscale / ZeroTier 点对点直连（零服务器）
 1. 两台设备保持「中心服务器地址」留空，填入相同的**房间共享密钥**。
-2. 在左侧 **远程协助 / 直连** 中输入对方地址（如 `100.64.0.10:48200` 或 `[2001:db8::1]:48200`），即可建立 TLS 1.3 加密 QUIC 远控。
+2. 在左侧 **远程协助 / 直连** 输入对方地址（如 `100.64.0.10:48200` 或 `[2001:db8::1]:48200`）即可建立 TLS 1.3 加密 QUIC 远控。
 
 ### 方式 3：自建私有信令与 P2P 节点（跨公网 NAT 打洞）
-仅需一台 1 核 1G 的 Linux VPS 即可为所有电脑与 Android 手机提供设备上线发现、公网 IPv6 直连交换与 EasyTier NAT 打洞：
-- **`uu-relay-server`**（纯 Rust，~2 MB 单文件）：中心信令、房间密钥鉴权与虚拟 IP 协调（默认端口 `8090/tcp`）。
-- **`EasyTier`**（独立外部进程，默认端口 `11010/tcp+udp`）：NAT 打洞与可选中继兜底；设置 `UU_ALLOW_RELAY=false` 可强制纯 P2P、零服务器视频流量。
+有一台任意 1 核 1G 的 Linux VPS，即可让所有 Windows 电脑与 Android 手机随时跨公网自动上线、自动优先 IPv6/UDP P2P 打洞；配置 `UU_ALLOW_RELAY=false` 更可实现**全程纯 P2P、零服务器视频转发流量**。
 
-> 部署前请在云服务器安全组放行 **`8090/tcp`** 与 **`11010/tcp+udp`**。
+---
 
-#### 部署方式 A：Docker Compose 一键部署（推荐）
+## 🖥️ 自建服务端 | Self-Hosted Server
+
+服务端由两个轻量组件组成（部署前请在云服务器安全组放行 **`8090/tcp`** 与 **`11010/tcp+udp`**）：
+- **`uu-relay-server`**（纯 Rust，~850 KB 压缩包）：设备注册、房间密钥鉴权、公网 IPv6 与虚拟 IP 协调。
+- **`EasyTier`**（独立进程）：公网 NAT 打洞与可选中继兜底。
+
+### 方案 A：Docker Compose 一键部署（推荐）
 ```bash
 git clone https://github.com/ZJK20520/uulite-remote.git
 cd uulite-remote/deploy
 cp .env.example .env
-# 编辑 .env，修改 PUBLIC_IP、UU_ROOM、UU_SECRET（可用 openssl rand -hex 12 生成强密钥）
-# 若希望全程纯 P2P 禁止服务器中继视频流量，可将 UU_ALLOW_RELAY 设为 false
+# 编辑 .env，填写 PUBLIC_IP、UU_ROOM、UU_SECRET（可用 openssl rand -hex 12 生成强密钥）
+# 如需全程纯 P2P 禁止服务器转发视频流量，将 UU_ALLOW_RELAY 设为 false
 nano .env
 docker compose up -d
-```
-验证健康状态：
-```bash
+
+# 验证健康检查
 curl http://127.0.0.1:8090/health
 ```
 
-#### 部署方式 B：Linux VPS 一键脚本（自动拉取 GitHub Releases 预编译服务端）
+### 方案 B：Linux VPS 一键脚本（自动拉取 GitHub Releases 预编译服务端）
 在 Linux 服务器以 `root` 运行：
 ```bash
 # 标准模式（P2P 优先 + 中继兜底）
 bash deploy/deploy_server.sh "<房间号>" "<强密钥>" "<服务器公网IP>"
 
-# 纯 P2P 模式（服务端仅做信令与打洞协调，不转发视频流量）
+# 纯 P2P 模式（服务端仅负责信令与打洞，零视频流量中继）
 UU_ALLOW_RELAY=false bash deploy/deploy_server.sh "<房间号>" "<强密钥>" "<服务器公网IP>"
 ```
-脚本会自动配置 systemd 托管、将密钥以 `chmod 640` 独立存入 `/etc/uulite/server.env`，并在结束时输出 **`uulite://...` 一键导入配置码**（直接粘贴进 PC 或 Android 客户端即可完成全部配置）。
+> 脚本会自动配置 `systemd` 托管、以 `chmod 640` 将密钥独立写入 `/etc/uulite/server.env`，并在结束时直接生成 **`uulite://...` 一键导入配置码**，粘贴进 PC / Android 客户端即可完成配置。
 
-#### 部署方式 C：纯源码编译服务端
+<details>
+<summary><b>方案 C：手动从源码编译服务端（Linux / Windows）</b></summary>
+
 ```bash
 cargo build --release -p uu-relay-server
 
@@ -92,61 +208,73 @@ UU_ALLOW_RELAY=true \
 ./target/release/uu-relay-server
 ```
 
+</details>
+
 ---
 
-## 从源码构建
+## 🛠️ 从源码构建 | Build from Source
 
-### 1. 构建 Windows 客户端与公开安装包
-环境要求：Windows 10/11 x64（脚本会自动引导 Rust `x86_64-pc-windows-gnu`、`w64devkit`、WebView2 Bootstrapper、EasyTier sidecar 与 Inno Setup 6.7+）：
+### Windows 客户端与公开安装包
+环境要求：Windows 10/11 x64（脚本会自动检测并引导 Rust `x86_64-pc-windows-gnu`、MinGW、WebView2 Bootstrapper、EasyTier sidecar 与 Inno Setup 6.7+）：
 
 ```powershell
-# 编译、运行全量工作区测试并打包公开通用安装包（零写死服务器/密钥）
+# 全量单测 + Release 编译 + 打包公开通用安装包（零写死服务器/密钥）
 powershell -ExecutionPolicy Bypass -File tools\package-v3.ps1 -Mode public
 # 产物：out\UULite-v3.9.25-Setup.exe
 ```
 
-> 公开安装包支持静默命令行预配，便于个人多机或内网批量部署：
-> ```powershell
-> .\UULite-v3.9.25-Setup.exe /VERYSILENT /SERVER=http://your-vps:8090 /ROOM=my-room /SECRET=your-secret
-> ```
+<details>
+<summary><b>批量静默部署 / 个人私有预配安装包 / Android APK 构建</b></summary>
 
-如需打包个人自用预配安装包：
+#### 1. 静默命令行预配安装
 ```powershell
-Copy-Item deploy\params.iss.example deploy\params.iss
-# 编辑 deploy\params.iss 填入你自己的服务器/房间/密钥（已在 .gitignore 中忽略）
-powershell -ExecutionPolicy Bypass -File tools\package-v3.ps1 -Mode private
-# 产物：out\UULite-v3.9.25-Setup-Private.exe
+.\UULite-v3.9.25-Setup.exe /VERYSILENT /SERVER=http://your-vps:8090 /ROOM=my-room /SECRET=your-secret
 ```
 
-### 2. 构建 Android 主控端 APK（可选）
-环境要求：JDK 17、Android SDK / NDK（API 26+）、Gradle、Rust `aarch64-linux-android` target 及 EasyTier arm64 静态二进制：
+#### 2. 打包个人私有预配安装包（自用双击即连）
+```powershell
+Copy-Item deploy\params.iss.example deploy\params.iss
+# 编辑 deploy\params.iss 填入自己的服务器/房间/密钥（已在 .gitignore 中忽略）
+powershell -ExecutionPolicy Bypass -File tools\package-v3.ps1 -Mode private
+```
+
+#### 3. 构建 Android 主控端 APK（arm64-v8a）
+需准备 JDK 17、Android SDK/NDK（API 26+）、Gradle、Rust `aarch64-linux-android` target 及 EasyTier arm64 静态二进制：
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\build-android.ps1
 ```
 
+</details>
+
 ---
 
-## 仓库结构
+## 📂 仓库结构 | Repository Layout
 
 ```text
-crates/
-├── proto/          # 统一 QUIC 帧协议、设备码、信令/控制/文件/画笔/外设消息定义
-├── net/            # QUIC (Quinn + Rustls)、RealtimeVideoCc 拥塞控制、RS-FEC、物理网卡隔离、Wake-on-LAN
-├── media/          # DXGI 零拷贝抓屏、Optimus CrossGpuBridge、MF H.265/H.264、TileJpeg、WASAPI、D3D11 Lanczos+CAS、壁纸抓取、剪贴板/光标/手柄/隐私屏
-├── app/            # Windows 服务 (UULiteService)、Session 1 抓屏代理、LAN 发现、EasyTier 托管、WebView2 主界面 & 远控窗口
-├── relay-server/   # 纯 Rust 中心信令、房间鉴权与 EasyTier 虚拟 IP 协调服务端
-└── android-core/   # Android 端 Rust QUIC + JNI 核心库
-android/            # Kotlin Android 主控端应用源码（MediaCodec 硬解 + 虚拟键盘 + 观看画笔）
-deploy/             # Dockerfile、docker-compose.yml、.env.example、Linux 一键部署脚本、systemd 模板
-installer/          # Inno Setup 6.7+ 现代化深浅色安装向导资源与中文许可协议
-tools/              # Windows 全自动构建/打包脚本与 Android 构建脚本
-.github/workflows/  # GitHub Actions 自动编译与 Release 发布流水线
+uulite-remote/
+├── crates/
+│   ├── proto/          # QUIC 帧协议、设备码、信令/控制/文件(UFC3)/画笔/外设消息定义
+│   ├── net/            # QUIC (Quinn + Rustls)、RealtimeVideoCc、RS-FEC、物理网卡隔离、WoL
+│   ├── media/          # DXGI 零拷贝、CrossGpuBridge、MF H.265/H.264、TileJpeg、WASAPI、D3D11 Lanczos+CAS、壁纸抓取、剪贴板/隐私屏
+│   ├── app/            # Windows 服务 (UULiteService)、Session-1 抓屏代理、LAN 发现、EasyTier 托管、WebView2 UI & 远控窗口
+│   ├── relay-server/   # 纯 Rust 中心信令、房间鉴权与虚拟 IP 协调服务端
+│   └── android-core/   # Android 端 Rust QUIC + JNI 核心库
+├── android/            # Kotlin Android 主控端源码（MediaCodec 硬解 + 虚拟键盘 + 观看画笔）
+├── deploy/             # Dockerfile、docker-compose.yml、.env.example、Linux 一键脚本、systemd 模板
+├── installer/          # Inno Setup 6.7+ 现代化深浅色安装向导素材与中文用户协议
+├── tools/              # Windows 全自动编译打包脚本与 Android 构建脚本
+├── docs/               # README 双主题视觉素材
+└── .github/workflows/  # GitHub Actions 自动编译与 Release 发布流水线
 ```
 
 ---
 
-## 开源协议与第三方声明
+## 📜 开源协议与致谢 | License & Credits
 
-- 本项目源码基于 [MIT License](LICENSE) 开源。
-- 第三方组件与独立外部进程声明（包含 EasyTier LGPL-3.0 与 Microsoft Edge WebView2 Runtime）详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-- 请严格在合法授权范围内使用本软件。
+- 本项目源码基于 [**MIT License**](LICENSE) 开源，欢迎 Star、Fork 与 PR。
+- 第三方开源组件与运行库许可清单请见 [**THIRD_PARTY_NOTICES.md**](THIRD_PARTY_NOTICES.md)。
+
+<div align="center">
+  <br />
+  <sub>Made with Rust &amp; ❤️ by <a href="https://github.com/ZJK20520">ZJK20520</a> &amp; UU Lite Contributors</sub>
+</div>
