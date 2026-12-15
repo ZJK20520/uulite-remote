@@ -416,9 +416,12 @@ pub mod win_mf {
     }
 
     /// Selects a real hardware DXGI adapter (NVIDIA / AMD / Intel iGPU or dGPU),
-    /// matching `preferred_luid` when specified and skipping software/WARP adapters.
-    pub(crate) unsafe fn pick_hw_dxgi_adapter(
+    /// matching `preferred_luid` first, then `preferred_vendor` (so an Intel QSV MFT without
+    /// `MFT_ENUM_ADAPTER_LUID` never gets bound to an NVIDIA dGPU on Optimus laptops),
+    /// skipping software/WARP adapters.
+    pub(crate) unsafe fn pick_hw_dxgi_adapter_for_vendor(
         preferred_luid: Option<u64>,
+        preferred_vendor: Option<u32>,
     ) -> Result<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
         let mut best: Option<(u8, usize, IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = None;
@@ -437,8 +440,15 @@ pub mod win_mf {
             if is_sw {
                 continue;
             }
+            let vendor_hit = preferred_vendor == Some(desc.VendorId);
             let known_vendor = matches!(desc.VendorId, 0x10DE | 0x1002 | 0x8086);
-            let tier = if known_vendor { 2u8 } else { 1u8 };
+            let tier = if vendor_hit {
+                3u8
+            } else if known_vendor {
+                2u8
+            } else {
+                1u8
+            };
             let vram = desc.DedicatedVideoMemory;
             let replace = match &best {
                 None => true,
@@ -452,12 +462,26 @@ pub mod win_mf {
             .ok_or_else(|| anyhow::anyhow!("no hardware DXGI adapter found"))
     }
 
-    /// Creates a multithread-protected D3D11 hardware video device + `IMFDXGIDeviceManager`
-    /// on either the exact `preferred_luid` GPU (for multi-GPU / hybrid laptops) or the best HW GPU.
     pub(crate) unsafe fn create_hw_d3d11_device_manager(
         preferred_luid: Option<u64>,
     ) -> Result<(ID3D11Device, ID3D11DeviceContext, IMFDXGIDeviceManager, String)> {
-        let (adapter1, desc) = pick_hw_dxgi_adapter(preferred_luid)?;
+        create_hw_d3d11_device_manager_for_backend(preferred_luid, EncoderBackend::MfSoftwareH264)
+    }
+
+    /// Creates a multithread-protected D3D11 hardware video device + `IMFDXGIDeviceManager`
+    /// on either the exact `preferred_luid` GPU, the vendor matching `backend` (for hybrid
+    /// Intel+NVIDIA laptops), or the best available HW GPU.
+    pub(crate) unsafe fn create_hw_d3d11_device_manager_for_backend(
+        preferred_luid: Option<u64>,
+        backend: EncoderBackend,
+    ) -> Result<(ID3D11Device, ID3D11DeviceContext, IMFDXGIDeviceManager, String)> {
+        let want_vendor = match backend {
+            EncoderBackend::Nvenc => Some(0x10DE),
+            EncoderBackend::Amf => Some(0x1002),
+            EncoderBackend::QuickSync => Some(0x8086),
+            _ => None,
+        };
+        let (adapter1, desc) = pick_hw_dxgi_adapter_for_vendor(preferred_luid, want_vendor)?;
         let adapter: IDXGIAdapter = adapter1.cast()?;
         let mut dev_opt: Option<ID3D11Device> = None;
         let mut ctx_opt: Option<ID3D11DeviceContext> = None;
@@ -762,7 +786,7 @@ pub mod win_mf {
                             if is_hw_pass {
                                 let mft_luid = read_adapter_luid(act);
                                 if let Ok((dev, ctx, mgr, gpu_name)) =
-                                    create_hw_d3d11_device_manager(mft_luid)
+                                    create_hw_d3d11_device_manager_for_backend(mft_luid, be)
                                 {
                                     let mgr_ptr = mgr.as_raw() as usize;
                                     if mft

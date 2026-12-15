@@ -102,9 +102,36 @@ impl RealtimeVideoCc {
         (58 * self.current_mtu).max(64 * 1024)
     }
 
+    /// Floor preserved for zero-loss delay-only trims (`rtt_infl >= trim_thresh` with 0 packet loss).
+    /// EasyTier P2P / cross-ISP links naturally jitter ±12-20ms around 60-85ms RTT; trimming all the
+    /// way down to 20 KB hard-caps throughput to `20 KB / 65ms = 313 KB/s` (14fps @ 2K HEVC) and adds
+    /// 140ms+ frame tail delay! Holding a 60 KB floor sustains ~7.5 Mbps (full 60fps HEVC) while still
+    /// capping queue growth cleanly; true congested packet loss can still back off down to `min_window`.
+    #[inline]
+    fn delay_trim_floor(&self) -> u64 {
+        (54 * self.current_mtu).max(60 * 1024)
+    }
+
     #[inline]
     fn persistent_min_window(&self) -> u64 {
         (10 * self.current_mtu).max(11 * 1024)
+    }
+
+    /// Computes `(hold_thresh, trim_thresh)` scaled with baseline RTT:
+    /// - LAN (`min_rtt < 15ms`): razor-tight `(8ms, 14ms)`
+    /// - WAN / EasyTier P2P (`min_rtt >= 15ms`): tolerates natural EasyTier `smoltcp`/NAT jitter
+    ///   (`~25%` hold, `~45%` trim, e.g. at 60ms RTT -> `15ms` hold / `27ms` trim) so healthy zero-loss
+    ///   P2P links never collapse into the 20 KB / 313 KB/s starvation trap.
+    #[inline]
+    fn delay_thresholds(min_rtt: Duration) -> (Duration, Duration) {
+        let base_ms = min_rtt.as_millis() as u64;
+        if base_ms < 15 {
+            (Duration::from_millis(8), Duration::from_millis(14))
+        } else {
+            let hold_ms = (base_ms / 4).clamp(10, 22);
+            let trim_ms = (base_ms * 45 / 100).clamp(22, 45);
+            (Duration::from_millis(hold_ms), Duration::from_millis(trim_ms))
+        }
     }
 
     fn update_min_rtt(&mut self, now: Instant, sample: Duration) -> Duration {
@@ -142,30 +169,36 @@ impl RealtimeVideoCc {
             return;
         }
 
-        // Delay-gradient guard: when WAN/EasyTier queue builds (+14ms over baseline), stop growing
-        // and gently trim once per RTT so standing bufferbloat never adds 100ms+ of control lag.
-        if rtt_infl >= Duration::from_millis(14) {
+        let (hold_thresh, trim_thresh) = Self::delay_thresholds(min_rtt);
+
+        // Delay-gradient guard: when WAN/EasyTier queue genuinely builds (`>= trim_thresh`), stop
+        // growing and gently trim once per RTT down to `delay_trim_floor` (never collapsing a
+        // zero-loss jittery EasyTier link into the 20 KB / 313 KB/s starvation trap).
+        if rtt_infl >= trim_thresh {
             let cooldown = smoothed.max(Duration::from_millis(30));
             if now.saturating_duration_since(self.last_delay_trim) >= cooldown {
                 self.last_delay_trim = now;
-                self.window = (self.window * 94 / 100).max(self.min_window());
-                self.ssthresh = self.ssthresh.min(self.window);
+                let floor = self.delay_trim_floor();
+                if self.window > floor {
+                    self.window = (self.window * 94 / 100).max(floor);
+                    self.ssthresh = self.ssthresh.min(self.window);
+                }
             }
             return;
         }
 
         // Critical fix over CUBIC: when video is app-limited between frames (30-60fps),
         // still allow `window` to recover back up to `recover_floor` while delay is clean
-        // so a single transient loss never traps dynamic frames in 2-RTT stalls!
+        // so a single transient loss or EasyTier jitter bump never traps frames in 2-RTT stalls!
         if app_limited {
-            if rtt_infl <= Duration::from_millis(8) && self.window < self.config.recover_floor {
+            if rtt_infl <= hold_thresh && self.window < self.config.recover_floor {
                 let inc = (bytes / 2).max(1);
                 self.window = (self.window + inc).min(self.config.recover_floor);
             }
             return;
         }
 
-        if rtt_infl > Duration::from_millis(8) {
+        if rtt_infl > hold_thresh {
             // Queue starting to form: hold window steady instead of overshooting.
             return;
         }
@@ -220,16 +253,22 @@ impl Controller for RealtimeVideoCc {
         self.ca_bytes_acked = 0;
 
         if is_persistent_congestion {
-            self.window = (self.window * 55 / 100).max(self.persistent_min_window());
+            self.window = (self.window * 55 / 100)
+                .max(self.persistent_min_window())
+                .min(self.window);
             self.ssthresh = self.window;
         } else if self.last_rtt_infl >= Duration::from_millis(16) {
             // Genuine router queue congestion (RTT inflated + loss): standard protective backoff.
-            self.window = (self.window * 82 / 100).max(self.min_window());
+            self.window = (self.window * 82 / 100)
+                .max(self.min_window())
+                .min(self.window);
             self.ssthresh = self.window;
         } else {
             // Non-congestion random ISP UDP QoS drop (flat RTT, empty router queue):
             // gently damp instead of collapsing cwnd to 20KB so FEC + 2K HEVC keeps flowing!
-            self.window = (self.window * 94 / 100).max(self.random_loss_floor());
+            self.window = (self.window * 94 / 100)
+                .max(self.random_loss_floor())
+                .min(self.window);
             self.ssthresh = self.window;
         }
     }
@@ -311,10 +350,10 @@ mod tests {
         );
 
         // Even while app_limited (typical 30-60fps video between frames), clean ACKs must recover
-        // window back up to recover_floor (48KB) instead of trapping video like CUBIC!
+        // window back up to recover_floor (96KB) instead of trapping video like CUBIC!
         let sent_after = t + Duration::from_millis(10);
         let ack_time = t + Duration::from_millis(60);
-        for _ in 0..80 {
+        for _ in 0..160 {
             cc.on_ack_sample(
                 ack_time,
                 sent_after,
@@ -325,12 +364,13 @@ mod tests {
             );
         }
         assert!(
-            cc.window() >= 48 * 1024,
+            cc.window() >= 96 * 1024,
             "app_limited clean ACKs failed to recover floor: {}",
             cc.window()
         );
 
-        // Delay-gradient guard trims gently when RTT inflates +24ms over baseline.
+        // Delay-gradient guard trims gently when RTT inflates +24ms over 48ms baseline
+        // (above trim_thresh=22ms), while respecting delay_trim_floor (60KB).
         let before_trim = cc.window();
         cc.on_ack_sample(
             ack_time + Duration::from_millis(100),
@@ -341,7 +381,7 @@ mod tests {
             Duration::from_millis(48),
         );
         assert!(
-            cc.window() < before_trim && cc.window() >= 20 * 1024,
+            cc.window() < before_trim && cc.window() >= 60 * 1024,
             "delay-gradient trim out of range: before={before_trim} after={}",
             cc.window()
         );
@@ -369,6 +409,35 @@ mod tests {
         assert!(
             cc.window() >= 64 * 1024,
             "flat-RTT random ISP loss collapsed cwnd below 64KB: {}",
+            cc.window()
+        );
+    }
+
+    #[test]
+    fn test_realtime_cc_survives_easytier_p2p_jitter_without_313kbs_collapse() {
+        // Reproduces real EasyTier P2P trace: 60ms baseline RTT with natural 62-84ms jitter
+        // and zero packet loss. `cwnd` MUST NOT collapse to 20 KB (which caps throughput to 313 KB/s!).
+        let t0 = Instant::now();
+        let cfg = Arc::new(RealtimeVideoCcConfig::default());
+        let mut cc = RealtimeVideoCc::new(cfg, t0, 1100);
+        let mut t = t0;
+        let samples_ms = [60u64, 72, 78, 65, 84, 70, 76, 61, 82, 68, 74, 63, 79, 67, 73, 62];
+        for _ in 0..4 {
+            for &ms in &samples_ms {
+                t += Duration::from_millis(75);
+                cc.on_ack_sample(
+                    t,
+                    t - Duration::from_millis(ms),
+                    16_384,
+                    true,
+                    Duration::from_millis(ms),
+                    Duration::from_millis(60),
+                );
+            }
+        }
+        assert!(
+            cc.window() >= 60 * 1024,
+            "EasyTier zero-loss jitter crushed cwnd below 60KB floor: {} bytes",
             cc.window()
         );
     }

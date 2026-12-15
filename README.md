@@ -226,7 +226,7 @@ UU_ALLOW_RELAY=true \
 ```powershell
 # 全量单测 + Release 编译 + 打包公开通用安装包（零写死服务器/密钥）
 powershell -ExecutionPolicy Bypass -File tools\package-v3.ps1 -Mode public
-# 产物：out\UULite-v3.9.27-Setup.exe
+# 产物：out\UULite-v3.9.28-Setup.exe
 ```
 
 <details>
@@ -234,7 +234,7 @@ powershell -ExecutionPolicy Bypass -File tools\package-v3.ps1 -Mode public
 
 #### 1. 静默命令行预配安装
 ```powershell
-.\UULite-v3.9.27-Setup.exe /VERYSILENT /SERVER=http://your-vps:8090 /ROOM=my-room /SECRET=your-secret
+.\UULite-v3.9.28-Setup.exe /VERYSILENT /SERVER=http://your-vps:8090 /ROOM=my-room /SECRET=your-secret
 ```
 
 #### 2. 打包个人私有预配安装包（自用双击即连）

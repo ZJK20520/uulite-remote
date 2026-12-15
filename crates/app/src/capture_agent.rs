@@ -1026,15 +1026,14 @@ pub async fn run_capture_agent(
     let cap_thread = std::thread::spawn(move || {
         attach_input_desktop();
         let mut target_kbps = kbps.clamp(800, 60_000);
-        let mut bitrate_bps = target_kbps.saturating_mul(1000);
+        let init_bitrate_bps = target_kbps.saturating_mul(1000);
         let mut cur_codec_pref = prefer_codec;
-        let mut cur_force_gdi = false;
         let mut pipe = match DesktopStreamPipeline::new_with_opts(
             cur_codec_pref,
             fps,
-            bitrate_bps,
+            init_bitrate_bps,
             0,
-            cur_force_gdi,
+            false,
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -1069,7 +1068,7 @@ pub async fn run_capture_agent(
         let mut vfr_win = Instant::now();
         let mut applied_enc_bps: u32 =
             vfr_compensated_bitrate_bps(target_kbps, eff_fps, vfr_fps_ema, false);
-        if applied_enc_bps != bitrate_bps {
+        if applied_enc_bps != init_bitrate_bps {
             pipe.set_bitrate(applied_enc_bps);
         }
         info!(
@@ -1081,7 +1080,7 @@ pub async fn run_capture_agent(
             pipe.is_zero_copy_gpu(),
             eff_fps,
             paced_fps,
-            bitrate_bps / 1000
+            init_bitrate_bps / 1000
         );
 
         // Immediately notify host with real desktop geometry & active encoder backend.
@@ -1191,7 +1190,6 @@ pub async fn run_capture_agent(
             }
             // Live anti-black-screen GDI compatibility toggle.
             if let Some(fgdi) = gdi_bg.lock().ok().and_then(|mut g| g.take()) {
-                cur_force_gdi = fgdi;
                 if let Err(e) = pipe.set_force_gdi(fgdi) {
                     warn!("capture-agent: set_force_gdi({fgdi}) failed: {e}");
                 } else {
@@ -1200,45 +1198,44 @@ pub async fn run_capture_agent(
                 }
             }
             // Live codec preference switch (Auto/H.265/H.264/TileJpeg).
+            // Uses `pipe.set_codec` which drops the existing DXGI OutputDuplication + HW MFT BEFORE
+            // opening the new pipeline (avoiding E_ACCESSDENIED -> CPU TileJpeg fallback!).
             if let Some(new_c) = codec_bg.lock().ok().and_then(|mut g| g.take()) {
                 cur_codec_pref = new_c;
-                let cur_mon = pipe.monitor_index();
-                match DesktopStreamPipeline::new_with_opts(
-                    cur_codec_pref,
-                    eff_fps,
-                    bitrate_bps,
-                    cur_mon,
-                    cur_force_gdi,
-                ) {
-                    Ok(mut fresh) => {
-                        fresh.set_quality_mode(cur_quality_mode);
+                match pipe.set_codec(cur_codec_pref) {
+                    Ok(()) => {
+                        pipe.set_quality_mode(cur_quality_mode);
                         paced_fps = clarity_paced_fps(
                             eff_fps,
                             target_kbps,
                             last_enc_dims.0,
                             last_enc_dims.1,
-                            fresh.codec(),
+                            pipe.codec(),
                             cur_quality_mode,
                         );
                         interval = Duration::from_micros(1_000_000 / paced_fps.max(1) as u64);
                         vfr_fps_ema = vfr_fps_ema.min(paced_fps as f32);
-                        applied_enc_bps = vfr_compensated_bitrate_bps(
-                            target_kbps,
-                            eff_fps,
-                            vfr_fps_ema,
-                            vfr_gate_waits >= 6,
-                        );
-                        fresh.set_bitrate(applied_enc_bps);
-                        fresh.force_keyframe();
-                        pipe = fresh;
+                        applied_enc_bps = if pipe.backend() == EncoderBackend::QuickSync {
+                            target_kbps.saturating_mul(1000)
+                        } else {
+                            vfr_compensated_bitrate_bps(
+                                target_kbps,
+                                eff_fps,
+                                vfr_fps_ema,
+                                vfr_gate_waits >= 6,
+                            )
+                        };
+                        pipe.set_bitrate(applied_enc_bps);
+                        pipe.force_keyframe();
                         if let Ok(mut r) = mon_rect_bg.lock() {
                             *r = pipe.monitor_rect();
                         }
                         info!(
-                            "capture-agent: switched codec pref {:?} -> active {:?}/{:?}",
+                            "capture-agent: switched codec pref {:?} -> active {:?}/{:?} zero_copy={}",
                             cur_codec_pref,
                             pipe.codec(),
-                            pipe.backend()
+                            pipe.backend(),
+                            pipe.is_zero_copy_gpu()
                         );
                     }
                     Err(e) => warn!("capture-agent: codec switch {:?} failed: {e}", new_c),
@@ -1270,7 +1267,6 @@ pub async fn run_capture_agent(
                 }
                 if pkbps > 0 {
                     target_kbps = clamp_abr_target_kbps(pkbps, abr_only, pipe.backend());
-                    bitrate_bps = target_kbps.saturating_mul(1000);
                 }
                 if pqmode != u8::MAX {
                     cur_quality_mode = pqmode.min(4);

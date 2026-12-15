@@ -106,7 +106,7 @@ impl DesktopStreamPipeline {
                             });
                         }
                         Err(e) => {
-                            tracing::info!(
+                            tracing::warn!(
                                 "gpu_pipeline: zero-copy {:?} unavailable ({e})",
                                 c
                             );
@@ -140,7 +140,7 @@ impl DesktopStreamPipeline {
                             break;
                         }
                         Err(e) => {
-                            tracing::debug!(
+                            tracing::warn!(
                                 "gpu_pipeline: hardware fallback {:?} unavailable ({e})",
                                 c
                             );
@@ -400,6 +400,39 @@ impl DesktopStreamPipeline {
         fresh.force_keyframe();
         *self = fresh;
         Ok(())
+    }
+
+    /// Cleanly drops the active DXGI duplication & hardware encoder MFT BEFORE rebuilding with a
+    /// new preferred codec (Auto/H.265/H.264/TileJpeg). Calling `new_with_opts` while the old
+    /// pipeline is still alive fails `IDXGIOutputDuplication` with `E_ACCESSDENIED` and forces a
+    /// catastrophic fallback to CPU TileJpeg!
+    pub fn set_codec(&mut self, prefer_codec: VideoCodec) -> Result<()> {
+        if self.prefer_codec == prefer_codec && self.codec() == prefer_codec {
+            self.force_keyframe();
+            return Ok(());
+        }
+        let prev_codec = self.prefer_codec;
+        let (fps, bps, mon, fgdi) = (self.fps, self.bitrate_bps, self.monitor_index, self.force_gdi);
+        #[cfg(windows)]
+        {
+            self.gpu = None;
+        }
+        self.fallback_cap = None;
+        self.fallback_enc = None;
+        match Self::new_with_opts(prefer_codec, fps, bps, mon, fgdi) {
+            Ok(mut fresh) => {
+                fresh.force_keyframe();
+                *self = fresh;
+                Ok(())
+            }
+            Err(e) => {
+                if let Ok(mut restored) = Self::new_with_opts(prev_codec, fps, bps, mon, fgdi) {
+                    restored.force_keyframe();
+                    *self = restored;
+                }
+                Err(e)
+            }
+        }
     }
 
     pub fn set_force_gdi(&mut self, force: bool) -> Result<()> {

@@ -2361,16 +2361,20 @@ async fn handle_connection(
                 // before standing bufferbloat adds 100ms+ of mouse-to-photon lag.
                 let backpressure_congested = in_flight_wait_ms >= 80 && abr_frames >= 3;
                 let backpressure_busy = in_flight_wait_ms >= 20;
-                let queue_thresh = if min_rtt_ms < 25 { 14 } else { 18 };
+                let queue_thresh = if min_rtt_ms < 25 {
+                    14
+                } else {
+                    (min_rtt_ms * 35 / 100).clamp(22, 36)
+                };
                 let raw_queue = rtt_infl >= queue_thresh && abr_frames >= 2;
                 if raw_queue {
                     queue_streak = queue_streak.saturating_add(1);
                 } else {
                     queue_streak = 0;
                 }
-                // Mild RTT bump waits 2 ticks (1s) to ignore wireless jitter, while a severe
-                // queue spike (>= 32ms, e.g. 48ms -> 80ms+) reacts IMMEDIATELY on tick 1!
-                let severe_queue = rtt_infl >= 32 && abr_frames >= 2;
+                // Mild RTT bump waits 2 ticks (1s) to ignore EasyTier/wireless jitter, while a severe
+                // queue spike reacts IMMEDIATELY on tick 1!
+                let severe_queue = rtt_infl >= queue_thresh.saturating_add(18) && abr_frames >= 2;
                 let early_queue = severe_queue || queue_streak >= 2;
 
                 if !is_driver {

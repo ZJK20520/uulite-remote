@@ -3560,7 +3560,16 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     if let Some((nx, ny)) = pending_mouse {
                         let dragging = !pressed_buttons.is_empty()
                             || last_click_at.elapsed() < Duration::from_millis(40);
-                        let cadence = Duration::from_millis(4);
+                        // Keep full 250Hz (4ms) on LAN / Direct IPv6 & during active drags;
+                        // over EasyTier userspace overlay tunnels, pace idle hover at 125Hz (8ms)
+                        // so 250 pkt/s hover datagrams don't bloat smoltcp alongside video & FrameAcks.
+                        let is_overlay = link_mode_label.contains("EasyTier")
+                            || link_mode_label.contains("中继");
+                        let cadence = if !dragging && is_overlay {
+                            Duration::from_millis(8)
+                        } else {
+                            Duration::from_millis(4)
+                        };
                         if last_mouse_send.elapsed() >= cadence {
                             last_mouse_send = Instant::now();
                             pending_mouse = None;

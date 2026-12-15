@@ -307,6 +307,15 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
   background:var(--blue-soft);
   color:var(--blue);
   margin-left:auto;
+  cursor:pointer;
+  position:relative;
+  transition:background .15s,color .15s,transform .12s;
+}
+.brand-ver:hover{background:rgba(50,114,250,.18)}
+.brand-ver.has-update{background:rgba(22,163,74,.14);color:var(--green)}
+.brand-ver.has-update::after{
+  content:"";position:absolute;top:-2px;right:-2px;width:6px;height:6px;
+  border-radius:50%;background:var(--green);box-shadow:0 0 0 2px var(--rail);
 }
 
 .ctrl-banner{
@@ -713,6 +722,38 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
   font-size:12.5px;color:var(--orange);
 }
 .offline-bar.show{display:flex}
+
+/* 在线更新提示条 & 关于弹窗更新卡片 */
+.update-bar{
+  display:none;align-items:center;gap:9px;
+  padding:8px 13px;margin-bottom:14px;
+  background:var(--blue-soft);border:1px solid var(--blue-line);border-radius:10px;
+  font-size:12.5px;color:var(--blue);
+}
+.update-bar.show{display:flex}
+.update-bar__txt{flex:1;min-width:0;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.update-bar__x{
+  width:24px;height:24px;display:grid;place-items:center;border:0;border-radius:6px;
+  background:transparent;color:var(--t3);cursor:pointer;flex:none;
+}
+.update-bar__x:hover{background:var(--hover);color:var(--t1)}
+.update-box{
+  margin-top:10px;padding:10px 12px;border-radius:10px;
+  background:var(--card-subtle);border:1px solid var(--line-strong);
+}
+.update-box__head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.update-box__status{font-size:12.5px;font-weight:600;color:var(--t1)}
+.update-box__status.ok{color:var(--green)}
+.update-box__status.new{color:var(--blue)}
+.update-box__status.err{color:var(--orange)}
+.update-box__meta{font:500 11px/16px var(--mono);color:var(--t3);margin-top:3px}
+.update-box__notes{
+  margin-top:8px;padding:7px 9px;border-radius:7px;
+  background:var(--card);border:1px solid var(--line);
+  font-size:11.5px;line-height:17px;color:var(--t2);
+  white-space:pre-wrap;word-break:break-word;max-height:110px;overflow:auto;
+}
+.update-box__actions{display:flex;flex-wrap:wrap;gap:7px;margin-top:9px}
 
 /* ==================== UU 风格远控中互动栏 & 侧栏角标 ==================== */
 .dev-conn-pill{
@@ -1368,6 +1409,7 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
   <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></symbol>
   <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></symbol>
   <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 3v4M17 5h4M5 17v4M3 19h4"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></symbol>
 </defs></svg>
 
 <div class="bg-wallpaper-ambient" id="bgWallpaperAmbient"></div>
@@ -1462,6 +1504,7 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
             <button data-m="code"><svg class="ic"><use href="#i-link"/></svg>连接码直连</button>
             <button data-m="folder"><svg class="ic"><use href="#i-folder"/></svg>打开下载目录</button>
             <button data-m="settings"><svg class="ic"><use href="#i-settings"/></svg>设置</button>
+            <button data-m="check_update"><svg class="ic"><use href="#i-download"/></svg><span data-i18n="检测更新">检测更新</span></button>
             <button data-m="about"><svg class="ic"><use href="#i-info"/></svg>关于 UU Lite</button>
             <div class="menu__sep"></div>
             <button data-m="close" class="danger"><svg class="ic"><use href="#i-power"/></svg>彻底退出</button>
@@ -1479,6 +1522,14 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
         <svg class="ic"><use href="#i-alert"/></svg>
         <span>本地后台服务（UULiteService）暂未响应，设备状态可能未更新。</span>
         <button class="btn-sm" id="offlineRetry" style="margin-left:auto">重试</button>
+      </div>
+
+      <div class="update-bar" id="updateBar">
+        <svg class="ic"><use href="#i-download"/></svg>
+        <span class="update-bar__txt" id="updateBarTxt">发现新版本</span>
+        <button class="btn-sm soft" id="updateBarView" data-i18n="查看详情">查看详情</button>
+        <button class="btn-sm primary" id="updateBarDl" data-i18n="下载更新">下载更新</button>
+        <button class="update-bar__x" id="updateBarClose" title="忽略本次提醒"><svg class="ic"><use href="#i-x"/></svg></button>
       </div>
 
       <div class="live-sess-bar hidden" id="liveSessionBar">
@@ -1679,6 +1730,16 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
               </div>
               <div class="s-ctl">
                 <button class="edit-ic" id="setOpenDl" title="打开下载文件夹"><svg class="ic"><use href="#i-folder"/></svg></button>
+              </div>
+            </div>
+            <div class="setrow">
+              <span class="s-ic"><svg class="ic ic--18"><use href="#i-download"/></svg></span>
+              <div class="s-main">
+                <div class="s-title" data-i18n="软件版本与在线更新">软件版本与在线更新</div>
+                <div class="s-desc" id="setUpdateDesc">当前版本 v__UULITE_VER__ · 自动检测 GitHub Releases 官方更新</div>
+              </div>
+              <div class="s-ctl">
+                <button class="btn-sm primary" id="setCheckUpdateBtn" data-i18n="检测更新">检测更新</button>
               </div>
             </div>
           </div>
@@ -2140,9 +2201,9 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
 
 <!-- 关于弹窗 -->
 <div class="overlay" id="aboutModal">
-  <div class="modal" style="width:390px">
+  <div class="modal" style="width:420px">
     <div class="modal__head">
-      <h2>关于 UU Lite 远程</h2>
+      <h2 data-i18n="关于 UU Lite 远程">关于 UU Lite 远程</h2>
       <button class="x" id="aboutX"><svg class="ic"><use href="#i-x"/></svg></button>
     </div>
     <div class="modal__body" style="padding-bottom:12px">
@@ -2159,10 +2220,22 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
       <div id="aboutSvcInfo" style="margin-top:10px;padding:7px 10px;border-radius:8px;background:var(--bg2);font:500 11.5px/18px var(--mono);color:var(--t2)">
         后台服务版本：检测中...
       </div>
+      <div class="update-box" id="aboutUpdateBox">
+        <div class="update-box__head">
+          <span class="update-box__status" id="aboutUpdateStatus">点击右侧按钮检测最新版本</span>
+          <button class="btn-sm" id="aboutCheckUpdateBtn" data-i18n="立即检测">立即检测</button>
+        </div>
+        <div class="update-box__meta" id="aboutUpdateMeta">GitHub Releases · ZJK20520/uulite-remote</div>
+        <div class="update-box__notes hidden" id="aboutUpdateNotes"></div>
+        <div class="update-box__actions">
+          <button class="btn-sm primary hidden" id="aboutDownloadBtn" data-i18n="下载 Windows 安装包">下载 Windows 安装包</button>
+          <button class="btn-sm soft" id="aboutReleaseBtn" data-i18n="打开发布页">打开发布页</button>
+        </div>
+      </div>
     </div>
     <div class="modal__foot">
       <span class="grow"></span>
-      <button class="btn primary" id="aboutOk">确定</button>
+      <button class="btn primary" id="aboutOk" data-i18n="确定">确定</button>
     </div>
   </div>
 </div>
@@ -2407,6 +2480,9 @@ const state = {
   localCfg: null,
   activeViewers: {},
   privacyWpUrl: "",
+  updateInfo: null,
+  updateChecking: false,
+  updateBannerDismissed: false,
   lang: (() => { try { return localStorage.getItem("uulite_lang") === "en" ? "en" : "zh"; } catch { return "zh"; } })(),
 };
 
@@ -2493,6 +2569,15 @@ const I18N_EN = {
   "硬件编解码器": "Hardware Codecs",
   "当前房间 / 本机虚拟 IP": "Current Room / Virtual IP",
   "远程开机 (WoL)": "Wake on LAN",
+  "检测更新": "Check Updates",
+  "立即检测": "Check Now",
+  "查看详情": "Details",
+  "下载更新": "Download",
+  "下载 Windows 安装包": "Download Windows Setup",
+  "打开发布页": "Open Releases",
+  "软件版本与在线更新": "Version & Updates",
+  "关于 UU Lite 远程": "About UU Lite Remote",
+  "确定": "OK",
 };
 function t(zh) {
   return (state.lang === "en" && I18N_EN[zh]) ? I18N_EN[zh] : zh;
@@ -2548,6 +2633,7 @@ function applyLanguageUI() {
   renderSidebar();
   renderDevice();
   if (state.view === "settings") renderNetInfo();
+  if (typeof renderUpdateUI === "function") renderUpdateUI();
 }
 
 window.__onActiveViewers = function(map) {
@@ -2716,9 +2802,219 @@ $("tbMenuList").onclick = (e) => {
   if (m === "code") showView("assist");
   else if (m === "folder") sendIpc({ action: "open_download_dir" });
   else if (m === "settings") showView("settings");
-  else if (m === "about") $("aboutModal").classList.add("open");
+  else if (m === "check_update") {
+    $("aboutModal").classList.add("open");
+    checkForUpdates(true);
+  }
+  else if (m === "about") {
+    $("aboutModal").classList.add("open");
+    renderUpdateUI();
+  }
   else if (m === "close") sendIpc({ action: "close" });
 };
+
+/* ==================== GitHub Releases 在线检测更新 ==================== */
+function formatAssetBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (!n || n <= 0) return "";
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+  return Math.max(1, Math.round(n / 1024)) + " KB";
+}
+
+function renderUpdateUI() {
+  const info = state.updateInfo;
+  const checking = state.updateChecking;
+  const verEl = $("brandVer");
+  const bar = $("updateBar");
+  const statusEl = $("aboutUpdateStatus");
+  const metaEl = $("aboutUpdateMeta");
+  const notesEl = $("aboutUpdateNotes");
+  const dlBtn = $("aboutDownloadBtn");
+  const relBtn = $("aboutReleaseBtn");
+  const chkBtn = $("aboutCheckUpdateBtn");
+  const setBtn = $("setCheckUpdateBtn");
+  const setDesc = $("setUpdateDesc");
+  const isEn = state.lang === "en";
+
+  if (chkBtn) {
+    chkBtn.disabled = checking;
+    chkBtn.textContent = checking ? (isEn ? "Checking..." : "检测中...") : t("立即检测");
+  }
+  if (setBtn) {
+    setBtn.disabled = checking;
+    setBtn.textContent = checking ? (isEn ? "Checking..." : "检测中...") : t("检测更新");
+  }
+
+  const hasNew = !!(info && info.ok && info.has_update);
+  if (verEl) verEl.classList.toggle("has-update", hasNew);
+
+  if (bar) {
+    bar.classList.toggle("show", hasNew && !state.updateBannerDismissed);
+    if (hasNew) {
+      const tag = info.tag_name || ("v" + info.latest_version);
+      $("updateBarTxt").textContent = isEn
+        ? `New release ${tag} available (current v${CLIENT_VER})`
+        : `发现新版本 ${tag}（当前 v${CLIENT_VER}），建议主控端与被控端同步升级`;
+      $("updateBarDl").classList.toggle("hidden", !info.download_url);
+    }
+  }
+
+  if (checking) {
+    if (statusEl) {
+      statusEl.className = "update-box__status";
+      statusEl.textContent = isEn ? "Checking GitHub Releases..." : "正在连接 GitHub Releases 检测最新版本...";
+    }
+    return;
+  }
+
+  if (!info) {
+    if (statusEl) {
+      statusEl.className = "update-box__status";
+      statusEl.textContent = isEn ? "Click to check for updates" : "点击右侧按钮检测最新版本";
+    }
+    if (notesEl) notesEl.classList.add("hidden");
+    if (dlBtn) dlBtn.classList.add("hidden");
+    return;
+  }
+
+  if (!info.ok) {
+    if (statusEl) {
+      statusEl.className = "update-box__status err";
+      statusEl.textContent = isEn ? "Update check failed" : "检测更新失败";
+    }
+    if (metaEl) metaEl.textContent = info.error || (isEn ? "Network error" : "无法连接 GitHub，请检查网络或代理");
+    if (notesEl) notesEl.classList.add("hidden");
+    if (dlBtn) dlBtn.classList.add("hidden");
+    if (setDesc) {
+      setDesc.textContent = isEn
+        ? `Current v${CLIENT_VER} · Check failed: ${info.error || "network error"}`
+        : `当前版本 v${CLIENT_VER} · 检测失败：${info.error || "网络不可达"}`;
+    }
+    return;
+  }
+
+  const tag = info.tag_name || ("v" + info.latest_version);
+  const sz = formatAssetBytes(info.asset_size);
+  if (hasNew) {
+    if (statusEl) {
+      statusEl.className = "update-box__status new";
+      statusEl.textContent = isEn ? `Update available: ${tag}` : `发现新版本 ${tag}`;
+    }
+    if (metaEl) {
+      const parts = [info.published_at ? `发布于 ${info.published_at}` : "", info.asset_name || "", sz].filter(Boolean);
+      metaEl.textContent = parts.join(" · ") || `GitHub Releases · ${tag}`;
+    }
+    if (setDesc) {
+      setDesc.textContent = isEn
+        ? `Current v${CLIENT_VER} · Latest ${tag} available`
+        : `当前版本 v${CLIENT_VER} · 发现新版本 ${tag}（可点击“检测更新”下载）`;
+    }
+  } else {
+    if (statusEl) {
+      statusEl.className = "update-box__status ok";
+      statusEl.textContent = isEn ? `Up to date (${tag})` : `当前已是最新版本（${tag}）`;
+    }
+    if (metaEl) {
+      metaEl.textContent = info.published_at
+        ? `GitHub Releases · ${tag} · ${info.published_at}`
+        : `GitHub Releases · ${tag}`;
+    }
+    if (setDesc) {
+      setDesc.textContent = isEn
+        ? `Current v${CLIENT_VER} · Up to date (${tag})`
+        : `当前版本 v${CLIENT_VER} · 已是最新版本（${tag}）`;
+    }
+  }
+
+  if (notesEl) {
+    if (info.notes) {
+      notesEl.textContent = info.notes;
+      notesEl.classList.remove("hidden");
+    } else {
+      notesEl.classList.add("hidden");
+    }
+  }
+  if (dlBtn) {
+    dlBtn.classList.toggle("hidden", !info.download_url);
+    dlBtn.textContent = info.asset_size
+      ? (isEn ? `Download Setup (${sz})` : `下载 Windows 安装包 (${sz})`)
+      : t("下载 Windows 安装包");
+  }
+  if (relBtn) {
+    relBtn.dataset.url = info.release_url || "https://github.com/ZJK20520/uulite-remote/releases";
+  }
+}
+
+function checkForUpdates(manual) {
+  if (state.updateChecking) return;
+  state.updateChecking = true;
+  if (manual) state.updateBannerDismissed = false;
+  renderUpdateUI();
+  sendIpc({ action: "check_update", enabled: Boolean(manual) });
+}
+
+window.__onUpdateResult = function(res, manual) {
+  state.updateChecking = false;
+  state.updateInfo = res || { ok: false, error: "无响应" };
+  renderUpdateUI();
+  if (!manual) return;
+  if (!res || !res.ok) {
+    toast((res && res.error) || "检测更新失败，请检查网络连接", "warn");
+  } else if (res.has_update) {
+    const tag = res.tag_name || ("v" + res.latest_version);
+    toast(state.lang === "en" ? `New release ${tag} available` : `发现新版本 ${tag}，可点击下载安装包`, "ok");
+  } else {
+    toast(state.lang === "en" ? `Already on latest v${CLIENT_VER}` : `当前已是最新版本 v${CLIENT_VER}`, "ok");
+  }
+};
+
+const brandVerBtn = $("brandVer");
+if (brandVerBtn) {
+  brandVerBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+  brandVerBtn.addEventListener("dblclick", (e) => e.stopPropagation());
+  brandVerBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    $("aboutModal").classList.add("open");
+    checkForUpdates(true);
+  });
+}
+if ($("setCheckUpdateBtn")) {
+  $("setCheckUpdateBtn").onclick = () => {
+    $("aboutModal").classList.add("open");
+    checkForUpdates(true);
+  };
+}
+if ($("aboutCheckUpdateBtn")) $("aboutCheckUpdateBtn").onclick = () => checkForUpdates(true);
+if ($("aboutDownloadBtn")) {
+  $("aboutDownloadBtn").onclick = () => {
+    const url = state.updateInfo && state.updateInfo.download_url;
+    if (url) sendIpc({ action: "open_url", body: url });
+  };
+}
+if ($("aboutReleaseBtn")) {
+  $("aboutReleaseBtn").onclick = () => {
+    const url = (state.updateInfo && state.updateInfo.release_url) || "https://github.com/ZJK20520/uulite-remote/releases";
+    sendIpc({ action: "open_url", body: url });
+  };
+}
+if ($("updateBarView")) {
+  $("updateBarView").onclick = () => {
+    $("aboutModal").classList.add("open");
+    renderUpdateUI();
+  };
+}
+if ($("updateBarDl")) {
+  $("updateBarDl").onclick = () => {
+    const url = state.updateInfo && (state.updateInfo.download_url || state.updateInfo.release_url);
+    if (url) sendIpc({ action: "open_url", body: url });
+  };
+}
+if ($("updateBarClose")) {
+  $("updateBarClose").onclick = () => {
+    state.updateBannerDismissed = true;
+    renderUpdateUI();
+  };
+}
 
 /* Views */
 function showView(v) {
@@ -4747,6 +5043,7 @@ renderHistory();
 sendIpc({ action: "read_local_config" });
 poll(true);
 setInterval(() => poll(false), 3000);
+setTimeout(() => checkForUpdates(false), 3500);
 </script>
 </body>
 </html>

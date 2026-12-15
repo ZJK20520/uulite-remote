@@ -1143,6 +1143,288 @@ async fn run_signaling_loop(
     }
 }
 
+pub(crate) const DEFAULT_UPDATE_REPO: &str = "ZJK20520/uulite-remote";
+
+pub(crate) fn configured_update_repo() -> String {
+    if let Ok(raw) = std::env::var("UULITE_UPDATE_REPO") {
+        let trimmed = raw.trim().trim_matches('/');
+        let mut parts = trimmed.split('/');
+        if let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) {
+            let valid = |s: &str| {
+                !s.is_empty()
+                    && s.len() <= 80
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            };
+            if valid(owner) && valid(repo) {
+                return format!("{owner}/{repo}");
+            }
+        }
+    }
+    DEFAULT_UPDATE_REPO.to_string()
+}
+
+fn parse_semver_tuple(raw: &str) -> (u64, u64, u64) {
+    let clean = raw
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    let mut parts = clean.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+/// Returns `true` strictly when `latest` is a newer semantic version than `current`.
+pub(crate) fn compare_semver(current: &str, latest: &str) -> bool {
+    parse_semver_tuple(latest) > parse_semver_tuple(current)
+}
+
+/// Strict allowlist for opening external release/download links from the desktop UI.
+pub(crate) fn is_allowed_external_url(url: &str) -> bool {
+    let u = url.trim();
+    if u.is_empty() || u.len() > 512 {
+        return false;
+    }
+    if u.bytes().any(|b| {
+        b <= 0x20
+            || b >= 0x7f
+            || matches!(
+                b,
+                b'"' | b'\'' | b'`' | b'&' | b'|' | b';' | b'<' | b'>' | b'^' | b'$' | b'\\'
+            )
+    }) {
+        return false;
+    }
+    let repo = configured_update_repo();
+    let repo_prefix = format!("https://github.com/{repo}");
+    let matches_repo = u == repo_prefix
+        || u.starts_with(&format!("{repo_prefix}/"));
+    matches_repo
+        || u.starts_with("https://objects.githubusercontent.com/")
+        || u.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+#[cfg(windows)]
+fn read_windows_http_proxy() -> Option<String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let settings = hkcu
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .ok()?;
+    let enabled: u32 = settings.get_value("ProxyEnable").ok()?;
+    if enabled == 0 {
+        return None;
+    }
+    let raw: String = settings.get_value("ProxyServer").ok()?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut picked: Option<&str> = None;
+    if raw.contains('=') {
+        for entry in raw.split(';') {
+            let entry = entry.trim();
+            if let Some(rest) = entry.strip_prefix("https=") {
+                picked = Some(rest.trim());
+                break;
+            }
+            if let Some(rest) = entry.strip_prefix("http=") {
+                if picked.is_none() {
+                    picked = Some(rest.trim());
+                }
+            }
+        }
+    } else {
+        picked = Some(raw);
+    }
+    let host = picked?.trim();
+    if host.is_empty() || host.starts_with("socks") {
+        return None;
+    }
+    if host.starts_with("http://") || host.starts_with("https://") {
+        Some(host.to_string())
+    } else {
+        Some(format!("http://{host}"))
+    }
+}
+
+#[cfg(not(windows))]
+fn read_windows_http_proxy() -> Option<String> {
+    None
+}
+
+async fn fetch_github_release_json(api_url: &str, ua: &str) -> Result<Value, String> {
+    let mut clients: Vec<reqwest::Client> = Vec::new();
+    if let Some(proxy_url) = read_windows_http_proxy() {
+        if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+            if let Ok(c) = reqwest::Client::builder()
+                .proxy(proxy)
+                .timeout(Duration::from_secs(6))
+                .build()
+            {
+                clients.push(c);
+            }
+        }
+    }
+    if let Ok(c) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(7))
+        .build()
+    {
+        clients.push(c);
+    }
+    if let Ok(c) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(7))
+        .build()
+    {
+        clients.push(c);
+    }
+
+    let mut last_err = String::from("无法初始化 HTTP 客户端");
+    for client in clients {
+        match client
+            .get(api_url)
+            .header(header::USER_AGENT, ua)
+            .header(header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    return resp
+                        .json::<Value>()
+                        .await
+                        .map_err(|e| format!("解析发布信息失败: {e}"));
+                }
+                if status == reqwest::StatusCode::FORBIDDEN
+                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                {
+                    return Err("GitHub API 访问频率受限，请稍后再试或直接打开发布页".into());
+                }
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    return Err("未找到已发布的版本（Release）".into());
+                }
+                last_err = format!("GitHub 返回 HTTP {}", status.as_u16());
+            }
+            Err(e) => {
+                last_err = format!("网络请求失败（{e}）");
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Queries GitHub Releases (`releases/latest`) and returns structured update metadata.
+pub(crate) async fn query_latest_github_release() -> Value {
+    let repo = configured_update_repo();
+    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let fallback_release_url = format!("https://github.com/{repo}/releases");
+    let ua = format!("UULite/{}", crate::APP_VERSION);
+
+    let data = match fetch_github_release_json(&api_url, &ua).await {
+        Ok(v) => v,
+        Err(err) => {
+            return json!({
+                "ok": false,
+                "has_update": false,
+                "current_version": crate::APP_VERSION,
+                "release_url": fallback_release_url,
+                "error": err,
+            });
+        }
+    };
+
+    let tag_name = data
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    let raw_html_url = data
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let release_url = if is_allowed_external_url(raw_html_url) {
+        raw_html_url.to_string()
+    } else {
+        fallback_release_url
+    };
+    let published_at = data
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(10)
+        .collect::<String>();
+    let raw_body = data
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let notes: String = raw_body.chars().take(600).collect();
+
+    let mut download_url = String::new();
+    let mut asset_name = String::new();
+    let mut asset_size: u64 = 0;
+    let mut android_url = String::new();
+    let mut android_name = String::new();
+
+    if let Some(assets) = data.get("assets").and_then(|v| v.as_array()) {
+        for a in assets {
+            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let dl = a
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let sz = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            if !is_allowed_external_url(dl) {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if download_url.is_empty() && lower.ends_with(".exe") && lower.contains("setup") {
+                download_url = dl.to_string();
+                asset_name = name.to_string();
+                asset_size = sz;
+            } else if android_url.is_empty() && lower.ends_with(".apk") {
+                android_url = dl.to_string();
+                android_name = name.to_string();
+            }
+        }
+    }
+
+    let has_update = !latest_version.is_empty()
+        && compare_semver(crate::APP_VERSION, &latest_version);
+
+    json!({
+        "ok": true,
+        "has_update": has_update,
+        "current_version": crate::APP_VERSION,
+        "latest_version": latest_version,
+        "tag_name": tag_name,
+        "release_url": release_url,
+        "download_url": download_url,
+        "asset_name": asset_name,
+        "asset_size": asset_size,
+        "android_url": android_url,
+        "android_name": android_name,
+        "published_at": published_at,
+        "notes": notes,
+    })
+}
+
+async fn handle_check_update() -> Json<Value> {
+    Json(query_latest_github_release().await)
+}
+
 fn is_allowed_cors_origin(origin: &str) -> bool {
     origin.is_empty()
         || origin == "null"
@@ -1319,6 +1601,7 @@ pub async fn run_daemon(
         .route("/import-config", post(handle_import_config))
         .route("/export-config", post(handle_export_config))
         .route("/test-server", post(handle_test_server))
+        .route("/check-update", get(handle_check_update))
         .route("/health", get(|| async { "ok" }))
         .layer(middleware::from_fn(cors_for_webview))
         .with_state(st);
@@ -1427,7 +1710,8 @@ mod win_scm {
 #[cfg(test)]
 mod tests {
     use super::{
-        encode_share_uri, enrich_peers, is_allowed_cors_origin, parse_import_config, AppConfig,
+        compare_semver, encode_share_uri, enrich_peers, is_allowed_cors_origin,
+        is_allowed_external_url, parse_import_config, AppConfig,
     };
     use uu_proto::{connect_code, Peer};
 
@@ -1528,6 +1812,37 @@ mod tests {
 
         // 5. Rejects invalid text
         assert!(parse_import_config("hello world not a config").is_err());
+    }
+
+    #[test]
+    fn test_compare_semver() {
+        assert!(compare_semver("3.9.27", "v3.9.28"));
+        assert!(compare_semver("3.9.27-native", "3.10.0"));
+        assert!(compare_semver("3.9.27", "4.0.0"));
+        assert!(!compare_semver("3.9.28", "v3.9.28"));
+        assert!(!compare_semver("3.9.28", "v3.9.27"));
+        assert!(!compare_semver("3.10.0", "3.9.99"));
+    }
+
+    #[test]
+    fn test_is_allowed_external_url() {
+        assert!(is_allowed_external_url(
+            "https://github.com/ZJK20520/uulite-remote/releases/tag/v3.9.28"
+        ));
+        assert!(is_allowed_external_url(
+            "https://github.com/ZJK20520/uulite-remote/releases/download/v3.9.28/UULite-v3.9.28-Setup.exe"
+        ));
+        assert!(is_allowed_external_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ));
+        assert!(!is_allowed_external_url("https://evil.example.com/setup.exe"));
+        assert!(!is_allowed_external_url(
+            "https://github.com/ZJK20520/uulite-remote-evil/releases"
+        ));
+        assert!(!is_allowed_external_url(
+            "https://github.com/ZJK20520/uulite-remote/releases & calc.exe"
+        ));
+        assert!(!is_allowed_external_url("file:///C:/Windows/System32/cmd.exe"));
     }
 }
 

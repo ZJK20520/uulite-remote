@@ -39,6 +39,42 @@ enum UiEvent {
     CustomWallpaper { data_url: String, activate: bool },
     PrivacyWallpaper { data_url: String },
     ActiveViewers(String),
+    UpdateResult { json: String, manual: bool },
+}
+
+#[cfg(windows)]
+fn open_external_url(url: &str) -> bool {
+    if !crate::service::is_allowed_external_url(url) {
+        return false;
+    }
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (rc as isize) > 32
+}
+
+#[cfg(not(windows))]
+fn open_external_url(url: &str) -> bool {
+    if !crate::service::is_allowed_external_url(url) {
+        return false;
+    }
+    let cmd = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    Command::new(cmd).arg(url).spawn().is_ok()
 }
 
 struct ActiveViewerEntry {
@@ -1119,6 +1155,37 @@ pub fn run(start_minimized: bool) -> Result<()> {
                         body: msg.body,
                     });
                 }
+                "check_update" => {
+                    let px = proxy.clone();
+                    let manual = msg.enabled;
+                    std::thread::spawn(move || {
+                        let res = match tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(rt) => rt.block_on(crate::service::query_latest_github_release()),
+                            Err(e) => serde_json::json!({
+                                "ok": false,
+                                "has_update": false,
+                                "current_version": crate::APP_VERSION,
+                                "error": format!("初始化检测更新线程失败: {e}"),
+                            }),
+                        };
+                        let _ = px.send_event(UiEvent::UpdateResult {
+                            json: res.to_string(),
+                            manual,
+                        });
+                    });
+                }
+                "open_url" => {
+                    let url = msg.body.trim().to_string();
+                    if !open_external_url(&url) {
+                        let _ = proxy.send_event(UiEvent::Toast {
+                            msg: "无法打开链接（仅允许打开官方 GitHub 发布页与安装包下载）".into(),
+                            kind: "warn".into(),
+                        });
+                    }
+                }
                 "fetch_wallpaper" => {
                     let lan_opt = msg.lan_addr.trim().parse::<SocketAddr>().ok();
                     let ipv6_opt = msg.ipv6_addr.trim().parse::<SocketAddr>().ok();
@@ -1479,6 +1546,12 @@ pub fn run(start_minimized: bool) -> Result<()> {
                 UiEvent::ActiveViewers(json) => {
                     let js = format!(
                         "if(window.__onActiveViewers)window.__onActiveViewers({json});"
+                    );
+                    let _ = webview.evaluate_script(&js);
+                }
+                UiEvent::UpdateResult { json, manual } => {
+                    let js = format!(
+                        "if(window.__onUpdateResult)window.__onUpdateResult({json},{manual});"
                     );
                     let _ = webview.evaluate_script(&js);
                 }
