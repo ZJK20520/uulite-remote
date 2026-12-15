@@ -46,18 +46,28 @@ pub struct LanDiscovery {
     entries: RwLock<HashMap<String, LanPeerEntry>>,
 }
 
+fn compute_lan_tag(room: &str, secret: &str) -> String {
+    if secret.trim().is_empty() {
+        String::new()
+    } else {
+        room_beacon_tag(room, secret)
+    }
+}
+
 impl LanDiscovery {
     pub fn new(room: &str, secret: &str, local_nic: Ipv4Addr) -> Self {
         Self {
-            tag: RwLock::new(room_beacon_tag(room, secret)),
+            tag: RwLock::new(compute_lan_tag(room, secret)),
             local_nic,
             entries: RwLock::new(HashMap::new()),
         }
     }
 
     /// Hot-reloads the room authentication tag and clears peers from the previous room.
+    /// When `secret` is empty, LAN broadcasting & ingestion are paused so unconfigured
+    /// installations never expose themselves or mix with strangers on shared Wi-Fi.
     pub fn update_room(&self, room: &str, secret: &str) {
-        let next = room_beacon_tag(room, secret);
+        let next = compute_lan_tag(room, secret);
         *self.tag.write().unwrap() = next;
         self.entries.write().unwrap().clear();
     }
@@ -83,6 +93,9 @@ impl LanDiscovery {
             return false;
         }
         let cur_tag = self.tag.read().unwrap().clone();
+        if cur_tag.is_empty() {
+            return false;
+        }
         let tag_ok: bool = b.tag.as_bytes().ct_eq(cur_tag.as_bytes()).into();
         if !tag_ok {
             return false;
@@ -218,8 +231,8 @@ impl LanDiscovery {
                     _ = iv.tick() => {
                         if let Some(ref tx) = tx_sock {
                             let (id, code, name) = self_info();
-                            if !id.is_empty() {
-                                let cur_tag = me.tag.read().unwrap().clone();
+                            let cur_tag = me.tag.read().unwrap().clone();
+                            if !id.is_empty() && !cur_tag.is_empty() {
                                 let beacon = LanBeacon {
                                     v: 3,
                                     tag: cur_tag,
@@ -319,5 +332,34 @@ mod tests {
         assert_eq!(offline_peers.len(), 1);
         assert_eq!(offline_peers[0].quic_addr, "192.168.1.55:48200");
         assert_eq!(offline_peers[0].lan_addr, "192.168.1.55:48200");
+
+        // Empty room secret disables LAN discovery completely so unconfigured installs
+        // never mix with strangers on shared Wi-Fi.
+        let blank = LanDiscovery::new("local", "", local);
+        let blank_beacon = LanBeacon {
+            v: 3,
+            tag: room_beacon_tag("local", ""),
+            id: "stranger-1".into(),
+            code: connect_code("stranger-1"),
+            name: "stranger".into(),
+            quic_port: 48200,
+        };
+        assert!(!blank.ingest_beacon(
+            &serde_json::to_vec(&blank_beacon).unwrap(),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88)),
+            "self-id",
+            "AAAA-BBBB"
+        ));
+        blank.update_room("local", "my-lan-secret");
+        let authed_beacon = LanBeacon {
+            tag: room_beacon_tag("local", "my-lan-secret"),
+            ..blank_beacon
+        };
+        assert!(blank.ingest_beacon(
+            &serde_json::to_vec(&authed_beacon).unwrap(),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88)),
+            "self-id",
+            "AAAA-BBBB"
+        ));
     }
 }

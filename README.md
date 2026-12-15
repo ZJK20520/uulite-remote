@@ -63,6 +63,7 @@
 > **请严格在合法授权范围内使用本软件**
 > - 本项目仅用于个人设备管理、远程开发办公及已获设备所有者明确授权的远程协助场景，严禁用于任何未经授权的远程侵入、监控或违反法律法规的用途。
 > - **开源无绑定承诺**：公开版安装包（`UULite-v*-Setup.exe`）**不含任何写死的私人服务器、远控后门或默认密码**，零服务器即可在局域网 / IPv6 / Tailscale 下直接使用。
+> - **空凭据拦截保护**：若房间共享密钥与访问 PIN 均为空，客户端将自动静默局域网广播并拒绝一切外部连接、壁纸与硬件探测，避免公共 Wi-Fi / 宿舍局域网误连。
 > - **退出防静默被控保护**：默认情况下，彻底退出托盘客户端后后台服务会自动拒绝所有外部连接并同步离线状态；仅当你在「偏好与安全设置」中主动开启「无人值守」时才允许后台常驻被控。
 > - 第三方组件声明（含 EasyTier `LGPL-3.0` 独立进程调用与 Microsoft Edge WebView2 Runtime）详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
@@ -220,7 +221,7 @@ UU_ALLOW_RELAY=true \
 ```powershell
 # 全量单测 + Release 编译 + 打包公开通用安装包（零写死服务器/密钥）
 powershell -ExecutionPolicy Bypass -File tools\package-v3.ps1 -Mode public
-# 产物：out\UULite-v3.9.25-Setup.exe
+# 产物：out\UULite-v3.9.26-Setup.exe
 ```
 
 <details>
@@ -228,7 +229,7 @@ powershell -ExecutionPolicy Bypass -File tools\package-v3.ps1 -Mode public
 
 #### 1. 静默命令行预配安装
 ```powershell
-.\UULite-v3.9.25-Setup.exe /VERYSILENT /SERVER=http://your-vps:8090 /ROOM=my-room /SECRET=your-secret
+.\UULite-v3.9.26-Setup.exe /VERYSILENT /SERVER=http://your-vps:8090 /ROOM=my-room /SECRET=your-secret
 ```
 
 #### 2. 打包个人私有预配安装包（自用双击即连）

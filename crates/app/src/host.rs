@@ -1598,6 +1598,56 @@ async fn start_or_reuse_shared_pipeline(
     Ok(handle)
 }
 
+const ERR_NO_CREDENTIALS_CONFIGURED: &str =
+    "对方尚未设置房间共享密钥或访问 PIN（安全保护已拦截空凭据接入，请在「偏好与安全设置」中配置密钥或 PIN）";
+
+/// Validates the room secret (and enforces that at least one of room secret or access PIN is configured)
+/// before admitting a `ControlMsg::Hello` handshake.
+fn authorize_hello_secret(
+    expected_secret: &str,
+    access_pin: &str,
+    room_token: &str,
+) -> Result<(), &'static str> {
+    let secret_set = !expected_secret.trim().is_empty();
+    let pin_set = !access_pin.trim().is_empty();
+    if !secret_set && !pin_set {
+        return Err(ERR_NO_CREDENTIALS_CONFIGURED);
+    }
+    if secret_set {
+        let base_tok = room_token.split('|').next().unwrap_or(room_token);
+        let ok: bool = base_tok
+            .as_bytes()
+            .ct_eq(expected_secret.as_bytes())
+            .into();
+        if !ok {
+            return Err("invalid room token");
+        }
+    }
+    Ok(())
+}
+
+/// Validates credentials for unprivileged metadata/wallpaper/punch probes (`PunchReq`, `WallpaperReq`, `HostInfoReq`).
+/// Always denies when neither room secret nor access PIN is configured; when only PIN is configured,
+/// requires the matching PIN in `room_token` (`"<secret>|<pin>"`).
+fn authorize_probe_credentials(expected_secret: &str, access_pin: &str, room_token: &str) -> bool {
+    let secret_set = !expected_secret.trim().is_empty();
+    let pin_set = !access_pin.trim().is_empty();
+    let (base_tok, supplied_pin) = match room_token.split_once('|') {
+        Some((t, p)) => (t, p),
+        None => (room_token, ""),
+    };
+    if secret_set {
+        base_tok
+            .as_bytes()
+            .ct_eq(expected_secret.as_bytes())
+            .into()
+    } else if pin_set {
+        !supplied_pin.is_empty() && bool::from(supplied_pin.as_bytes().ct_eq(access_pin.as_bytes()))
+    } else {
+        false
+    }
+}
+
 async fn handle_connection(
     conn: Connection,
     cfg: Arc<HostConfig>,
@@ -1625,11 +1675,8 @@ async fn handle_connection(
             peer_addr,
         } => {
             let expected_secret = cfg.room_secret.read().await.clone();
-            let base_tok = room_token.split('|').next().unwrap_or(&room_token);
-            let auth_ok: bool = base_tok
-                .as_bytes()
-                .ct_eq(expected_secret.as_bytes())
-                .into();
+            let need_pin = cfg.access_pin.read().await.clone();
+            let auth_ok = authorize_probe_credentials(&expected_secret, &need_pin, &room_token);
             let mut punched = false;
             if auth_ok {
                 if let Ok(std::net::SocketAddr::V6(v6)) =
@@ -1655,10 +1702,8 @@ async fn handle_connection(
         }
         ControlMsg::WallpaperReq { room_token } => {
             let expected_secret = cfg.room_secret.read().await.clone();
-            let ok: bool = room_token
-                .as_bytes()
-                .ct_eq(expected_secret.as_bytes())
-                .into();
+            let need_pin = cfg.access_pin.read().await.clone();
+            let ok = authorize_probe_credentials(&expected_secret, &need_pin, &room_token);
             let service_mode = cfg.service_mode;
             let jpeg = if ok {
                 tokio::task::spawn_blocking(move || {
@@ -1703,14 +1748,11 @@ async fn handle_connection(
         }
         ControlMsg::HostInfoReq { room_token } => {
             let expected_secret = cfg.room_secret.read().await.clone();
-            let base_tok = room_token.split('|').next().unwrap_or(&room_token);
-            let ok: bool = base_tok
-                .as_bytes()
-                .ct_eq(expected_secret.as_bytes())
-                .into();
+            let need_pin = cfg.access_pin.read().await.clone();
+            let ok = authorize_probe_credentials(&expected_secret, &need_pin, &room_token);
             if ok {
                 let active_n = hub.subscriber_count().await;
-                let pin_req = !cfg.access_pin.read().await.is_empty();
+                let pin_req = !need_pin.trim().is_empty();
                 let hn = cfg.host_name.read().await.clone();
                 let qp = cfg.listen_port;
                 let info = tokio::task::spawn_blocking(move || {
@@ -1733,10 +1775,15 @@ async fn handle_connection(
                 let _ = write_frame(&mut send, &ControlMsg::HostInfoResp(info)).await;
                 let _ = write_frame(&mut send, &ControlMsg::HostHardwareExtra(extra)).await;
             } else {
+                let reason = if expected_secret.trim().is_empty() && need_pin.trim().is_empty() {
+                    ERR_NO_CREDENTIALS_CONFIGURED
+                } else {
+                    "invalid room token"
+                };
                 let _ = write_frame(
                     &mut send,
                     &ControlMsg::Reject {
-                        reason: "invalid room token".into(),
+                        reason: reason.into(),
                     },
                 )
                 .await;
@@ -1757,19 +1804,16 @@ async fn handle_connection(
             ..
         } => {
             let expected_secret = cfg.room_secret.read().await.clone();
-            let (base_tok, supplied_pin) = match room_token.split_once('|') {
+            let need_pin = cfg.access_pin.read().await.clone();
+            let (_, supplied_pin) = match room_token.split_once('|') {
                 Some((t, p)) => (t, p),
                 None => (room_token.as_str(), ""),
             };
-            let ok: bool = base_tok
-                .as_bytes()
-                .ct_eq(expected_secret.as_bytes())
-                .into();
-            if !ok {
+            if let Err(reason) = authorize_hello_secret(&expected_secret, &need_pin, &room_token) {
                 let _ = write_frame(
                     &mut send,
                     &ControlMsg::Reject {
-                        reason: "invalid room token".into(),
+                        reason: reason.into(),
                     },
                 )
                 .await;
@@ -1804,8 +1848,7 @@ async fn handle_connection(
                     return Ok(());
                 }
             }
-            let need_pin = cfg.access_pin.read().await.clone();
-            if !need_pin.is_empty() {
+            if !need_pin.trim().is_empty() {
                 let pin_ok: bool = supplied_pin.as_bytes().ct_eq(need_pin.as_bytes()).into();
                 if !pin_ok {
                     let _ = write_frame(
@@ -3849,5 +3892,36 @@ mod tests {
             lock.admit(6, "hwid-D", "PC-D", false, MAX_CONCURRENT_SUBSCRIBERS),
             AdmitDecision::DenyFull
         );
+    }
+
+    #[test]
+    fn test_empty_credentials_are_strictly_rejected() {
+        // Fresh public install: blank room_secret AND blank access_pin MUST block both Hello and probes.
+        assert_eq!(
+            authorize_hello_secret("", "", ""),
+            Err(ERR_NO_CREDENTIALS_CONFIGURED)
+        );
+        assert_eq!(
+            authorize_hello_secret("   ", "  ", "|"),
+            Err(ERR_NO_CREDENTIALS_CONFIGURED)
+        );
+        assert!(!authorize_probe_credentials("", "", ""));
+        assert!(!authorize_probe_credentials("", "", "|"));
+
+        // Room secret configured: matching token accepted, blank/wrong rejected.
+        assert!(authorize_hello_secret("my-secret", "", "my-secret").is_ok());
+        assert!(authorize_hello_secret("my-secret", "", "my-secret|pin").is_ok());
+        assert_eq!(
+            authorize_hello_secret("my-secret", "", ""),
+            Err("invalid room token")
+        );
+        assert!(authorize_probe_credentials("my-secret", "", "my-secret"));
+        assert!(!authorize_probe_credentials("my-secret", "", "wrong"));
+
+        // Blank room secret + non-empty PIN: Hello proceeds to PIN gate; probes require matching PIN.
+        assert!(authorize_hello_secret("", "246810", "").is_ok());
+        assert!(!authorize_probe_credentials("", "246810", ""));
+        assert!(!authorize_probe_credentials("", "246810", "|000000"));
+        assert!(authorize_probe_credentials("", "246810", "|246810"));
     }
 }
