@@ -43,9 +43,23 @@ $env:LIBCLANG_PATH = "$Work\llvm\libclang-18.1.1.data\platlib\clang\native"
 if (-not (Test-Path "$env:LIBCLANG_PATH\libclang.dll")) { Expand-Archive "$Work\libclang.zip" "$Work\llvm" -Force }
 if (-not (Test-Path "$Work\protoc\bin\protoc.exe")) { Expand-Archive "$Work\protoc.zip" "$Work\protoc" -Force }
 $env:PATH = "$Work\protoc\bin;$env:PATH"
-$headers = (gcc -print-file-name=include).Trim()
+# EasyTier pins Rust 1.95 without a host triple. On Windows runners rustup
+# otherwise defaults to MSVC even when the parent build targets MinGW.
+$env:RUSTUP_TOOLCHAIN = '1.95-x86_64-pc-windows-gnu'
+$hostInfo = & rustc.exe -vV
+if ($LASTEXITCODE -or $hostInfo -notcontains 'host: x86_64-pc-windows-gnu') {
+    throw "Install the GNU host with rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal"
+}
+if ((gcc -dumpmachine) -ne 'x86_64-w64-mingw32') { throw 'Expected x64 MinGW GCC' }
+$headers = (gcc -print-file-name=include).Trim() -replace '\\','/'
 $ucrt = (Split-Path (Split-Path (Get-Command gcc.exe).Source)) -replace '\\','/'
-$env:BINDGEN_EXTRA_CLANG_ARGS = "--target=x86_64-pc-windows-gnu -isystem $headers -isystem $ucrt/include"
+# Do not let bindgen append the runner's LLVM resource headers after GCC's
+# stddef.h. Both declare max_align_t. MinGW distributions use two CRT layouts.
+$crt = @("$ucrt/include", "$ucrt/x86_64-w64-mingw32/include") |
+    Where-Object { Test-Path "$_/stdio.h" } | Select-Object -First 1
+if (-not $crt -or -not (Test-Path "$headers/stddef.h")) { throw "Missing MinGW headers under $ucrt" }
+$env:BINDGEN_EXTRA_CLANG_ARGS = "--target=x86_64-pc-windows-gnu -nostdinc -isystem `"$headers`" -isystem `"$crt`""
+Write-Host "EasyTier: $env:RUSTUP_TOOLCHAIN, GCC headers $headers, CRT $crt"
 
 if (-not (Test-Path -LiteralPath $source)) {
     $temp = Join-Path $Work ("unpack-" + [guid]::NewGuid().ToString('N'))

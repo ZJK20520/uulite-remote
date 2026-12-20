@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   server-linux:
@@ -38,20 +38,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
-      - name: Ensure MSYS2 MinGW toolchain on PATH
+      - name: Install GNU host toolchain for EasyTier
+        run: rustup toolchain install 1.95-x86_64-pc-windows-gnu --profile minimal
+      - name: Ensure MinGW toolchain on PATH
         shell: pwsh
         run: |
-          foreach ($mingw in @('C:\msys64\ucrt64\bin', 'C:\msys64\mingw64\bin')) {
-            if (Test-Path "$mingw\gcc.exe") {
+          foreach ($mingw in @('C:\msys64\ucrt64\bin', 'C:\msys64\mingw64\bin', 'C:\mingw64\bin')) {
+            if ((Test-Path "$mingw\gcc.exe") -and (Test-Path "$mingw\dlltool.exe")) {
               "$mingw" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
               Write-Host "Using MinGW toolchain: $mingw"
-              break
+              exit 0
             }
           }
+          throw "Missing x64 MinGW GCC and dlltool"
       - name: Build, test & package PUBLIC generic installer (zero hardcoded server)
         shell: pwsh
         run: |
           powershell -ExecutionPolicy Bypass -File tools\package-v3.ps1 -Mode public
+          if ($LASTEXITCODE) { throw "Windows packaging failed" }
           Copy-Item dist-v3\uu-relay-server.exe out\uu-relay-server-windows-x86_64.exe -Force
       - uses: actions/upload-artifact@v4
         with:
@@ -135,29 +139,118 @@ jobs:
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           echo "sdk.dir=${SDK}" > android/local.properties
           VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$VER" ]]; then exit 1; fi
           echo "Building Android APK version ${VER}..."
           (cd android && gradle assembleRelease "-PappVersion=${VER}" --no-daemon)
-          mkdir -p out
-          cp android/app/build/outputs/apk/release/app-release.apk "out/UULite-v${VER}-Android.apk"
-          ls -lh "out/UULite-v${VER}-Android.apk"
+          mkdir unsigned
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk unsigned/app.apk
+          cp android/release-cert.sha256 unsigned/
+          echo "$VER" > unsigned/version
       - uses: actions/upload-artifact@v4
+        with:
+          name: android-unsigned
+          path: unsigned/
+          retention-days: 1
+          if-no-files-found: error
+
+  sign-android:
+    name: Sign and verify Android APK
+    needs: android-apk
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    environment: android-release
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      # No checkout, Gradle or third-party build scripts in the signing job.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: android-unsigned
+          path: unsigned
+      - name: Sign with the fixed release key
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.UULITE_ANDROID_KEYSTORE_B64 }}
+          STORE_PASS: ${{ secrets.UULITE_ANDROID_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${KEYSTORE_B64:?Missing Android keystore}" "${STORE_PASS:?Missing Android password}"
+          umask 077
+          key="$(mktemp "$RUNNER_TEMP/uulite.XXXXXXXX")"
+          trap 'rm -f "$key"' EXIT
+          printf %s "$KEYSTORE_B64" | base64 --decode > "$key"
+          unset KEYSTORE_B64
+          bt="$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -type d -name '[0-9]*' | sort -V | tail -1)"
+          ver="$(tr -d '\r\n' < unsigned/version)"
+          [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mkdir out
+          apk="out/UULite-v${ver}-Android.apk"
+          "$bt/apksigner" sign --ks "$key" --ks-key-alias uulite --ks-pass env:STORE_PASS \
+            --v4-signing-enabled false --out "$apk" unsigned/app.apk
+          unset STORE_PASS
+          expected="$(tr -d '\r\n' < unsigned/release-cert.sha256)"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          "$bt/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/verification"
+          grep -Fx "Signer #1 certificate SHA-256 digest: $expected" "$RUNNER_TEMP/verification"
+          grep -Fx 'Number of signers: 1' "$RUNNER_TEMP/verification"
+          "$bt/aapt" dump badging "$apk" > "$RUNNER_TEMP/manifest"
+          grep -F "package: name='com.uulite.remote'" "$RUNNER_TEMP/manifest" | grep -F "versionName='$ver'"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-arm64-apk
           path: out/UULite-v*-Android.apk
+          if-no-files-found: error
+
+  upgrade-test:
+    name: Test Android in-place install
+    if: github.event_name == 'workflow_dispatch'
+    needs: sign-android
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-arm64-apk
+      - name: Verify reinstall on Android 14 without uninstalling
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo chmod 666 /dev/kvm
+          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          image="system-images;android-34;google_apis;x86_64"
+          sdkmanager --install "emulator" "$image" >/dev/null
+          echo no | avdmanager create avd -n upgrade -k "$image" --force
+          emulator -avd upgrade -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          trap 'adb emu kill || true' EXIT
+          timeout 300 adb wait-for-device
+          timeout 240 bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 2; done'
+          adb shell getprop ro.product.cpu.abilist
+          adb install UULite-v*-Android.apk
+          before="$(adb shell pm list packages -U com.uulite.remote)"
+          [[ "$before" == *com.uulite.remote* ]]
+          adb install -r UULite-v*-Android.apk
+          test "$before" = "$(adb shell pm list packages -U com.uulite.remote)"
 
   publish-release:
     name: Publish GitHub Release
-    needs: [server-linux, client-windows, android-apk]
-    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    needs: [server-linux, client-windows, sign-android]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: '{server-linux-x86_64,windows-x64-bundle,android-arm64-apk}'
           path: artifacts
           merge-multiple: true
       - name: Generate SHA256SUMS
         run: |
           cd artifacts
+          test -f "UULite-${GITHUB_REF_NAME}-Android.apk"
+          test -f "UULite-${GITHUB_REF_NAME}-Setup.exe"
+          test -f uu-relay-server-linux-x86_64.tar.gz
+          test -f uu-relay-server-windows-x86_64.exe
+          test "$(ls -1 | wc -l)" -eq 4
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Create GitHub Release
