@@ -203,7 +203,6 @@ struct DaemonState {
     config_ver_tx: watch::Sender<u64>,
     center_connected: AtomicBool,
     center_error: RwLock<String>,
-    allow_relay: AtomicBool,
 }
 
 type Shared = Arc<DaemonState>;
@@ -311,7 +310,7 @@ async fn handle_state(State(st): State<Shared>) -> Json<Value> {
         "lan_only_mode": lan_only_mode,
         "center_connected": center_connected,
         "center_error": center_error,
-        "allow_relay": st.allow_relay.load(Ordering::Acquire),
+        "allow_relay": false,
         "quic_port": cfg.quic_port,
         "et_running": st.et.is_running(),
         "et_restarts": st.et.restarts(),
@@ -858,10 +857,6 @@ struct ResolveReq {
 
 fn enrich_peers(peers: &mut [Peer]) {
     for p in peers.iter_mut() {
-        // Center server reports each peer's own home private LAN IP (e.g. 192.168.1.2:48200),
-        // which is unreachable across WAN and would falsely show "LAN" badges and block direct
-        // IPv6 promotion! Real same-LAN addresses are populated exclusively by `LanDiscovery::merge_into`.
-        p.lan_addr.clear();
         if p.code.is_empty() && !p.id.is_empty() {
             p.code = connect_code(&p.id);
         }
@@ -931,6 +926,7 @@ async fn handle_resolve(
         {
             if resp.status().is_success() {
                 if let Ok(mut g) = resp.json::<GenericResp>().await {
+                    st.lan.verify_routes(&mut g.peers).await;
                     enrich_peers(&mut g.peers);
                     if let Some(p) = g.peers.first().cloned() {
                         if !p.quic_addr.is_empty() {
@@ -945,6 +941,7 @@ async fn handle_resolve(
                                 Json(json!({
                                     "ok": true,
                                     "quic_addr": p.quic_addr,
+                                    "lan_addr": p.lan_addr,
                                     "name": p.name,
                                 })),
                             );
@@ -1027,15 +1024,15 @@ async fn run_signaling_loop(
                 if let Ok(mut reg) = resp.json::<RegisterResp>().await {
                     if reg.ok {
                         st.center_connected.store(true, Ordering::Release);
-                        st.allow_relay.store(reg.allow_relay, Ordering::Release);
                         *st.center_error.write().await = String::new();
                         if reg.self_device.code.is_empty() && !reg.self_device.id.is_empty() {
                             reg.self_device.code = connect_code(&reg.self_device.id);
                         }
+                        st.lan.verify_routes(&mut reg.peers).await;
                         enrich_peers(&mut reg.peers);
                         info!(
-                            "registered with center: code={} vip={} et_server={} allow_relay={}",
-                            reg.self_device.code, reg.self_device.virtual_ip, reg.et_server, reg.allow_relay
+                            "registered with center: code={} vip={} et_server={} direct_only=true",
+                            reg.self_device.code, reg.self_device.virtual_ip, reg.et_server
                         );
                         if !reg.self_device.virtual_ip.is_empty() {
                             let et = st.et.clone();
@@ -1044,10 +1041,9 @@ async fn run_signaling_loop(
                             let net = reg.et_network.clone();
                             let sec = reg.et_secret.clone();
                             let srv = reg.et_server.clone();
-                            let allow_relay = reg.allow_relay;
                             let peers_et = reg.peers.clone();
                             if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
-                                et.start(&vip, &name, &net, &sec, &srv, allow_relay, &peers_et)
+                                et.start(&vip, &name, &net, &sec, &srv, &peers_et)
                             })
                             .await
                             {
@@ -1086,6 +1082,7 @@ async fn run_signaling_loop(
                                         Ok(r) if r.status().is_success() => {
                                             st.center_connected.store(true, Ordering::Release);
                                             if let Ok(mut g) = r.json::<GenericResp>().await {
+                                                st.lan.verify_routes(&mut g.peers).await;
                                                 enrich_peers(&mut g.peers);
                                                 let et = st.et.clone();
                                                 let peers_et = g.peers.clone();
@@ -1527,7 +1524,6 @@ pub async fn run_daemon(
         config_ver_tx,
         center_connected: AtomicBool::new(false),
         center_error: RwLock::new(String::new()),
-        allow_relay: AtomicBool::new(true),
     });
 
     // 0. Zero-config LAN UDP broadcast discovery on physical NIC (works even offline).

@@ -1,10 +1,13 @@
 pub mod fec;
+pub mod routed;
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+/// Limit for legacy, single-message file transfer only.
+pub const MAX_FILE_TRANSFER_BYTES: u64 = 24 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CLIP_BYTES: usize = 8 * 1024 * 1024;
 pub const LAN_DISCOVERY_PORT: u16 = 48202;
@@ -95,10 +98,6 @@ pub struct RegisterReq {
     pub controller_only: bool,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterResp {
     #[serde(default)]
@@ -117,9 +116,8 @@ pub struct RegisterResp {
     pub et_network: String,
     #[serde(default)]
     pub et_secret: String,
-    /// Server policy: whether clients may fall back to server traffic relay (`true`) or must use
-    /// pure P2P / direct LAN / direct IPv6 (`false`). Defaults to `true` for older servers.
-    #[serde(default = "default_true")]
+    /// Legacy wire field. Missing policy never opts a client into relay.
+    #[serde(default)]
     pub allow_relay: bool,
 }
 
@@ -134,7 +132,7 @@ impl Default for RegisterResp {
             et_server: String::new(),
             et_network: String::new(),
             et_secret: String::new(),
-            allow_relay: true,
+            allow_relay: false,
         }
     }
 }
@@ -305,6 +303,11 @@ pub enum ControlMsg {
     ClipboardFiles {
         files: Vec<(String, Vec<u8>)>,
     },
+    /// Only on negotiated UFX2 bulk streams. Paste after writing the image.
+    PasteImage { jpeg: Vec<u8> },
+    /// Local service -> interactive agent only. Never forwarded from a network frame.
+    PrepareDrop { id: u64, point: [f32; 2] },
+    FinishDrop { id: u64, path: String },
 }
 
 /// Cursor shape IDs synced from Host to Viewer.
@@ -506,25 +509,34 @@ where
     }
 
     let chunks = (total + CHUNK_BYTES - 1) / CHUNK_BYTES;
-    let gaps = (chunks - 1) as u64;
     // Target spread based on pacing_bps, strictly bounded by `max_spread` (e.g. 35% of frame interval)
     // so pacing never delays the next frame while preventing 30-100 packet micro-bursts.
     let ideal_us = ((total as u128 * 8 * 1_000_000) / (pacing_bps.max(1) as u128)) as u64;
     let spread_us = ideal_us.min(max_spread.as_micros() as u64);
-    let step_us = (spread_us / gaps.max(1)).clamp(300, 3_000);
+    // Coalesce wakeups, not bytes. A per-gap minimum would exceed the frame
+    // budget on large IDRs, e.g. 63 x 300 us for a 512 KiB frame.
+    let batches = pacing_batches(chunks, spread_us);
     let start = tokio::time::Instant::now();
 
-    for (idx, chunk) in buf.chunks(CHUNK_BYTES).enumerate() {
+    for idx in 0..batches {
         if idx > 0 {
-            let target = start + std::time::Duration::from_micros(step_us * (idx as u64));
-            let now = tokio::time::Instant::now();
-            if target > now {
+            let target = start + std::time::Duration::from_micros(spread_us * idx as u64 / (batches - 1) as u64);
+            if target > tokio::time::Instant::now() {
                 tokio::time::sleep_until(target).await;
             }
         }
-        w.write_all(chunk).await?;
+        let (lo, hi) = batch_bounds(idx, batches, chunks);
+        w.write_all(&buf[lo * CHUNK_BYTES..(hi * CHUNK_BYTES).min(total)]).await?;
     }
     Ok(total)
+}
+
+fn pacing_batches(chunks: usize, spread_us: u64) -> usize {
+    chunks.min((spread_us / 300 + 1) as usize).max(1)
+}
+
+fn batch_bounds(idx: usize, batches: usize, chunks: usize) -> (usize, usize) {
+    (chunks * idx / batches, chunks * (idx + 1) / batches)
 }
 
 /// Wire-identical length-prefixed frame writer for background bulk transfers (`FilePush`,
@@ -659,6 +671,30 @@ mod tests {
             ControlMsg::Ping { ts_us } => assert_eq!(ts_us, 123456),
             _ => panic!("unexpected variant"),
         }
+    }
+
+    #[test]
+    fn pacing_preserves_chunks_and_never_exceeds_budget() {
+        assert_eq!(pacing_batches(64, 6000), 21);
+        for n in [1, 3, 9, 32, 64, 4096] {
+            for us in [0, 200, 300, 6000, 6944, 8333, 11111, 16666] {
+                let batches = pacing_batches(n, us);
+                assert!((batches - 1) as u64 * 300 <= us);
+                let mut next = 0;
+                for idx in 0..batches {
+                    let (lo, hi) = batch_bounds(idx, batches, n);
+                    assert_eq!(lo, next);
+                    assert!(hi > lo);
+                    next = hi;
+                }
+                assert_eq!(next, n);
+            }
+        }
+    }
+
+    #[test]
+    fn old_server_cannot_opt_in_by_omission() {
+        assert!(!RegisterResp::default().allow_relay);
     }
 
     #[tokio::test]

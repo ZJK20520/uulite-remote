@@ -24,6 +24,33 @@ struct SharedState {
     stop: bool,
 }
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StrokeVisibility {
+    Empty,
+    FadingUntil(Instant),
+    Persistent,
+}
+
+#[cfg(any(windows, test))]
+impl SharedState {
+    fn stroke_visibility(&self, now: Instant) -> StrokeVisibility {
+        let mut last_expiration = now;
+        for stroke in &self.strokes {
+            if stroke.fade_ms == 0 {
+                return StrokeVisibility::Persistent;
+            }
+            let expiration = stroke.created + std::time::Duration::from_millis(stroke.fade_ms.into());
+            last_expiration = last_expiration.max(expiration);
+        }
+        if last_expiration == now {
+            StrokeVisibility::Empty
+        } else {
+            StrokeVisibility::FadingUntil(last_expiration)
+        }
+    }
+}
+
 pub struct HostAnnotationOverlay {
     state: Arc<Mutex<SharedState>>,
     #[cfg(windows)]
@@ -85,6 +112,13 @@ impl HostAnnotationOverlay {
             });
             g.dirty = true;
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn stroke_visibility(&self) -> StrokeVisibility {
+        self.state
+            .lock()
+            .map_or(StrokeVisibility::Empty, |state| state.stroke_visibility(Instant::now()))
     }
 
     pub fn clear(&self) {
@@ -574,7 +608,38 @@ mod win_ann {
 
 #[cfg(test)]
 mod tests {
-    use super::{draw_segment_aa, stroke_alpha_factor};
+    use super::{draw_segment_aa, stroke_alpha_factor, SharedState, Stroke, StrokeVisibility};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn visibility_tracks_the_last_visible_stroke() {
+        let now = Instant::now();
+        let mut state = SharedState::default();
+        assert_eq!(state.stroke_visibility(now), StrokeVisibility::Empty);
+
+        let mut mark = Stroke {
+            points: vec![(0.25, 0.5)],
+            color: 0xFFEF4444,
+            width: 5.0,
+            created: now,
+            fade_ms: 400,
+        };
+        state.strokes.push(mark.clone());
+        mark.fade_ms = 1200;
+        state.strokes.push(mark.clone());
+        let expiry = now + Duration::from_millis(1200);
+        assert_eq!(
+            state.stroke_visibility(now + Duration::from_millis(700)),
+            StrokeVisibility::FadingUntil(expiry)
+        );
+        assert_eq!(state.stroke_visibility(expiry), StrokeVisibility::Empty);
+
+        mark.fade_ms = 0;
+        state.strokes.push(mark);
+        assert_eq!(state.stroke_visibility(expiry), StrokeVisibility::Persistent);
+        state.strokes.clear();
+        assert_eq!(state.stroke_visibility(expiry), StrokeVisibility::Empty);
+    }
 
     #[test]
     fn test_annotation_rasterizer_and_fade() {

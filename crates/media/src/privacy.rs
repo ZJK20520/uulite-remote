@@ -857,7 +857,7 @@ mod win_privacy {
 ///
 /// Supports live updates (`update`) as multiple watchers join/leave or switch Control <-> Watch,
 /// is marked `WDA_EXCLUDEFROMCAPTURE` so it never appears in the remote video stream, and lets
-/// the local user terminate all remote sessions with a single click (stopping auto-reconnect).
+/// the local user clear watch annotations or terminate sessions without opening the main app.
 pub struct HostControlBanner {
     #[cfg(windows)]
     hwnd: isize,
@@ -874,15 +874,26 @@ impl HostControlBanner {
         controller: Option<&str>,
         watchers: &[String],
         stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        annotations: std::sync::Arc<crate::annotation::HostAnnotationOverlay>,
     ) -> Option<Self> {
         #[cfg(windows)]
         {
-            win_banner::spawn_banner(controller, watchers, stop_flag)
+            win_banner::spawn_banner(controller, watchers, stop_flag, annotations)
         }
         #[cfg(not(windows))]
         {
-            let _ = (controller, watchers, stop_flag);
+            let _ = (controller, watchers, stop_flag, annotations);
             None
+        }
+    }
+
+    /// Refresh the open controls when an annotation changes after the last watcher left.
+    pub fn annotations_changed(&self) {
+        #[cfg(windows)]
+        if self.alive.load(std::sync::atomic::Ordering::Acquire)
+            && self.content.lock().is_ok_and(|content| !content.has_watchers)
+        {
+            win_banner::post_refresh(self.hwnd);
         }
     }
 
@@ -919,6 +930,7 @@ impl Drop for HostControlBanner {
 #[cfg(windows)]
 mod win_banner {
     use super::HostControlBanner;
+    use crate::annotation::{HostAnnotationOverlay, StrokeVisibility};
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -948,6 +960,7 @@ mod win_banner {
     const WM_TIMER: u32 = 0x0113;
     const WM_APP_REFRESH_TEXT: u32 = 0x8002;
     const TIMER_AUTO_COLLAPSE: usize = 1;
+    const TIMER_CLEAR_BUTTON_EXPIRY: usize = 2;
     const AUTO_COLLAPSE_MS: u32 = 5500;
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
@@ -973,6 +986,7 @@ mod win_banner {
     const IDC_ARROW: usize = 32512;
     const BTN_W: i32 = 76;
     const BTN_H: i32 = 30;
+    const CLEAR_BTN_W: i32 = 80;
     const MINI_W: i32 = 26;
     const MINI_H: i32 = 28;
     const RIGHT_PAD: i32 = 10;
@@ -1046,6 +1060,7 @@ mod win_banner {
         pub title_w: Vec<u16>,
         pub sub_w: Vec<u16>,
         pub btn_w: Vec<u16>,
+        pub has_watchers: bool,
         pub accent_color: u32,
         pub badge_bg: u32,
     }
@@ -1119,6 +1134,7 @@ mod win_banner {
             title_w: to_wide(&title),
             sub_w: to_wide(&sub),
             btn_w: to_wide(btn),
+            has_watchers: w_cnt != 0,
             accent_color: accent,
             badge_bg,
         }
@@ -1127,6 +1143,7 @@ mod win_banner {
     struct BannerState {
         content: Arc<Mutex<BannerContent>>,
         stop_flag: Arc<AtomicBool>,
+        annotations: Arc<HostAnnotationOverlay>,
         alive: Arc<AtomicBool>,
         collapsed: bool,
         expanded_x: i32,
@@ -1136,10 +1153,34 @@ mod win_banner {
         tab_pressed: bool,
         btn_hover: bool,
         btn_pressed: bool,
+        can_clear: bool,
+        clear_hover: bool,
+        clear_pressed: bool,
         collapse_hover: bool,
         collapse_pressed: bool,
         close_hover: bool,
         close_pressed: bool,
+    }
+
+    /// Re-check the state without polling when there are no marks or one will persist.
+    unsafe fn sync_clear_button(hwnd: *mut c_void, st: &mut BannerState) {
+        let watchers = st.content.lock().is_ok_and(|content| content.has_watchers);
+        let visibility = if st.collapsed || watchers {
+            StrokeVisibility::Empty
+        } else {
+            st.annotations.stroke_visibility()
+        };
+        st.can_clear = !st.collapsed && (watchers || visibility != StrokeVisibility::Empty);
+        if !st.can_clear {
+            st.clear_hover = false;
+            st.clear_pressed = false;
+        }
+        let _ = KillTimer(hwnd, TIMER_CLEAR_BUTTON_EXPIRY);
+        if let StrokeVisibility::FadingUntil(expires) = visibility {
+            let remaining = expires.saturating_duration_since(std::time::Instant::now());
+            let millis = (remaining.as_millis() + 1).clamp(10, i32::MAX as u128) as u32;
+            let _ = SetTimer(hwnd, TIMER_CLEAR_BUTTON_EXPIRY, millis, ptr::null());
+        }
     }
 
     #[link(name = "kernel32")]
@@ -1294,6 +1335,13 @@ mod win_banner {
     }
 
     #[inline]
+    pub(super) fn clear_btn_rect_dims(w: i32, h: i32) -> (i32, i32, i32, i32) {
+        let (left, top, _, bottom) = disconnect_btn_rect_dims(w, h);
+        let right = left - BTN_GAP;
+        (right - CLEAR_BTN_W, top, right, bottom)
+    }
+
+    #[inline]
     pub(super) const fn banner_dimensions() -> (i32, i32, i32, i32) {
         (BANNER_W, BANNER_H, COLLAPSED_W, COLLAPSED_H)
     }
@@ -1327,6 +1375,12 @@ mod win_banner {
     #[inline]
     fn disconnect_btn_rect(w: i32, h: i32) -> RECT {
         let (left, top, right, bottom) = disconnect_btn_rect_dims(w, h);
+        RECT { left, top, right, bottom }
+    }
+
+    #[inline]
+    fn clear_btn_rect(w: i32, h: i32) -> RECT {
+        let (left, top, right, bottom) = clear_btn_rect_dims(w, h);
         RECT { left, top, right, bottom }
     }
 
@@ -1374,6 +1428,11 @@ mod win_banner {
     }
 
     #[inline]
+    fn in_clear_btn(st: &BannerState, x: i32, y: i32, w: i32, h: i32) -> bool {
+        st.can_clear && in_rect(x, y, &clear_btn_rect(w, h))
+    }
+
+    #[inline]
     fn in_collapse_btn(x: i32, y: i32, w: i32, h: i32) -> bool {
         in_rect(x, y, &collapse_btn_rect(w, h))
     }
@@ -1401,6 +1460,8 @@ mod win_banner {
             st.collapsed = true;
             st.btn_hover = false;
             st.btn_pressed = false;
+            st.clear_hover = false;
+            st.clear_pressed = false;
             st.collapse_hover = false;
             st.collapse_pressed = false;
             st.close_hover = false;
@@ -1439,6 +1500,7 @@ mod win_banner {
             );
             let _ = SetTimer(hwnd, TIMER_AUTO_COLLAPSE, AUTO_COLLAPSE_MS, ptr::null());
         }
+        sync_clear_button(hwnd, st);
         InvalidateRect(hwnd, ptr::null(), 0);
     }
 
@@ -1466,6 +1528,10 @@ mod win_banner {
             WM_ERASEBKGND => 1,
             WM_MOUSEACTIVATE => MA_NOACTIVATE,
             WM_APP_REFRESH_TEXT => {
+                let st_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BannerState;
+                if let Some(st) = st_ptr.as_mut() {
+                    sync_clear_button(hwnd, st);
+                }
                 InvalidateRect(hwnd, ptr::null(), 0);
                 0
             }
@@ -1487,6 +1553,12 @@ mod win_banner {
                             set_collapsed(hwnd, &mut *st_ptr, true);
                         }
                     }
+                } else if wparam == TIMER_CLEAR_BUTTON_EXPIRY {
+                    let st_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BannerState;
+                    if let Some(st) = st_ptr.as_mut() {
+                        sync_clear_button(hwnd, st);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
                 }
                 0
             }
@@ -1504,6 +1576,7 @@ mod win_banner {
                 let cw = rc.right - rc.left;
                 let ch = rc.bottom - rc.top;
                 if in_disconnect_btn(pt.x, pt.y, cw, ch)
+                    || st_ptr.as_ref().is_some_and(|st| in_clear_btn(st, pt.x, pt.y, cw, ch))
                     || in_collapse_btn(pt.x, pt.y, cw, ch)
                     || in_close_btn(pt.x, pt.y, cw, ch)
                 {
@@ -1532,10 +1605,16 @@ mod win_banner {
                     let cw = rc.right - rc.left;
                     let ch = rc.bottom - rc.top;
                     let hov = in_disconnect_btn(x, y, cw, ch);
+                    let clear_hov = in_clear_btn(st, x, y, cw, ch);
                     let col_hov = in_collapse_btn(x, y, cw, ch);
                     let c_hov = in_close_btn(x, y, cw, ch);
-                    if st.btn_hover != hov || st.collapse_hover != col_hov || st.close_hover != c_hov {
+                    if st.btn_hover != hov
+                        || st.clear_hover != clear_hov
+                        || st.collapse_hover != col_hov
+                        || st.close_hover != c_hov
+                    {
                         st.btn_hover = hov;
+                        st.clear_hover = clear_hov;
                         st.collapse_hover = col_hov;
                         st.close_hover = c_hov;
                         InvalidateRect(hwnd, ptr::null(), 0);
@@ -1557,6 +1636,8 @@ mod win_banner {
                         }
                     } else if st.btn_hover
                         || st.btn_pressed
+                        || st.clear_hover
+                        || st.clear_pressed
                         || st.collapse_hover
                         || st.collapse_pressed
                         || st.close_hover
@@ -1564,6 +1645,8 @@ mod win_banner {
                     {
                         st.btn_hover = false;
                         st.btn_pressed = false;
+                        st.clear_hover = false;
+                        st.clear_pressed = false;
                         st.collapse_hover = false;
                         st.collapse_pressed = false;
                         st.close_hover = false;
@@ -1589,9 +1672,10 @@ mod win_banner {
                     let cw = rc.right - rc.left;
                     let ch = rc.bottom - rc.top;
                     st.btn_pressed = in_disconnect_btn(x, y, cw, ch);
+                    st.clear_pressed = in_clear_btn(st, x, y, cw, ch);
                     st.collapse_pressed = in_collapse_btn(x, y, cw, ch);
                     st.close_pressed = in_close_btn(x, y, cw, ch);
-                    if st.btn_pressed || st.collapse_pressed || st.close_pressed {
+                    if st.btn_pressed || st.clear_pressed || st.collapse_pressed || st.close_pressed {
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
                 }
@@ -1618,15 +1702,22 @@ mod win_banner {
                     let cw = rc.right - rc.left;
                     let ch = rc.bottom - rc.top;
                     let inside_disc = in_disconnect_btn(x, y, cw, ch);
+                    let inside_clear = in_clear_btn(st, x, y, cw, ch);
                     let inside_col = in_collapse_btn(x, y, cw, ch);
                     let inside_close = in_close_btn(x, y, cw, ch);
                     let was_disc = st.btn_pressed;
+                    let was_clear = st.clear_pressed;
                     let was_col = st.collapse_pressed;
                     let was_close = st.close_pressed;
                     st.btn_pressed = false;
+                    st.clear_pressed = false;
                     st.collapse_pressed = false;
                     st.close_pressed = false;
-                    if inside_col && was_col {
+                    if inside_clear && was_clear {
+                        st.annotations.clear();
+                        sync_clear_button(hwnd, st);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    } else if inside_col && was_col {
                         set_collapsed(hwnd, st, true);
                     } else if inside_close && was_close {
                         // Dismiss floating notification WITHOUT disconnecting the remote session.
@@ -1654,6 +1745,9 @@ mod win_banner {
                     let tab_hover = !st_ptr.is_null() && (*st_ptr).tab_hover;
                     let hover = !st_ptr.is_null() && (*st_ptr).btn_hover;
                     let pressed = !st_ptr.is_null() && (*st_ptr).btn_pressed;
+                    let can_clear = !st_ptr.is_null() && (*st_ptr).can_clear;
+                    let clear_hover = !st_ptr.is_null() && (*st_ptr).clear_hover;
+                    let clear_pressed = !st_ptr.is_null() && (*st_ptr).clear_pressed;
                     let col_hover = !st_ptr.is_null() && (*st_ptr).collapse_hover;
                     let col_pressed = !st_ptr.is_null() && (*st_ptr).collapse_pressed;
                     let close_hover = !st_ptr.is_null() && (*st_ptr).close_hover;
@@ -1817,6 +1911,27 @@ mod win_banner {
                     DeleteObject(btn_br);
                     DeleteObject(btn_pen);
 
+                    let mut clear_rc = clear_btn_rect(w, h);
+                    if can_clear {
+                        let clear_color = if clear_pressed {
+                            0x0069_5547
+                        } else if clear_hover {
+                            0x0055_4133
+                        } else {
+                            0x003B_291E
+                        };
+                        let br = CreateSolidBrush(clear_color);
+                        let pen = CreatePen(PS_SOLID, 1, 0x0055_4133);
+                        let old_br = SelectObject(hdc, br);
+                        let old_pen = SelectObject(hdc, pen);
+                        RoundRect(hdc, clear_rc.left, clear_rc.top, clear_rc.right, clear_rc.bottom, 9, 9);
+                        SelectObject(hdc, old_br);
+                        SelectObject(hdc, old_pen);
+                        DeleteObject(br);
+                        DeleteObject(pen);
+                    }
+                    let text_right = if can_clear { clear_rc.left } else { btn_rc.left } - 10;
+
                     // Fonts
                     let f_title = CreateFontW(-13, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
                     let f_sub = CreateFontW(-11, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
@@ -1848,7 +1963,7 @@ mod win_banner {
                     let mut title_rc = RECT {
                         left: 88,
                         top: 9,
-                        right: btn_rc.left - 10,
+                        right: text_right,
                         bottom: 30,
                     };
                     DrawTextW(
@@ -1867,7 +1982,7 @@ mod win_banner {
                     let mut sub_rc = RECT {
                         left: 88,
                         top: 30,
-                        right: btn_rc.left - 10,
+                        right: text_right,
                         bottom: 49,
                     };
                     DrawTextW(
@@ -1890,6 +2005,17 @@ mod win_banner {
                         &mut btn_rc,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                     );
+
+                    if can_clear {
+                        let clear_w = to_wide("清除标注");
+                        DrawTextW(
+                            hdc,
+                            clear_w.as_ptr(),
+                            clear_w.len().saturating_sub(1) as i32,
+                            &mut clear_rc,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+                    }
 
                     // Collapse button ("∧") — tucks banner into sleek top-edge pull tab
                     let col_rc = collapse_btn_rect(w, h);
@@ -1980,6 +2106,7 @@ mod win_banner {
             }
             WM_DESTROY => {
                 let _ = KillTimer(hwnd, TIMER_AUTO_COLLAPSE);
+                let _ = KillTimer(hwnd, TIMER_CLEAR_BUTTON_EXPIRY);
                 let st_ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut BannerState;
                 if !st_ptr.is_null() {
                     let st = Box::from_raw(st_ptr);
@@ -1997,6 +2124,7 @@ mod win_banner {
         controller: Option<&str>,
         watchers: &[String],
         stop_flag: Arc<AtomicBool>,
+        annotations: Arc<HostAnnotationOverlay>,
     ) -> Option<HostControlBanner> {
         let content = Arc::new(Mutex::new(build_banner_content(controller, watchers)));
         let content_bg = content.clone();
@@ -2055,6 +2183,7 @@ mod win_banner {
             let st = Box::new(BannerState {
                 content: content_bg,
                 stop_flag,
+                annotations,
                 alive: alive_bg,
                 collapsed: false,
                 expanded_x: x,
@@ -2064,12 +2193,17 @@ mod win_banner {
                 tab_pressed: false,
                 btn_hover: false,
                 btn_pressed: false,
+                can_clear: false,
+                clear_hover: false,
+                clear_pressed: false,
                 collapse_hover: false,
                 collapse_pressed: false,
                 close_hover: false,
                 close_pressed: false,
             });
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
+            let st = Box::into_raw(st);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, st as isize);
+            sync_clear_button(hwnd, &mut *st);
             let _ = SetLayeredWindowAttributes(hwnd, 0, 244, LWA_ALPHA);
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             let pref = DWMWCP_ROUND;
@@ -2139,20 +2273,32 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn test_host_banner_tracks_watcher_presence() {
+        use super::win_banner::build_banner_content;
+        assert!(!build_banner_content(None, &[]).has_watchers);
+        assert!(!build_banner_content(Some("Controller"), &[]).has_watchers);
+        let watchers = ["Viewer".to_string()];
+        assert!(build_banner_content(None, &watchers).has_watchers);
+        assert!(build_banner_content(Some("Controller"), &watchers).has_watchers);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn test_host_banner_button_layout_and_collapse_bounds() {
         use super::win_banner::{
-            banner_dimensions, clamp_collapsed_x, clamp_expanded_x, close_btn_rect_dims,
-            collapse_btn_rect_dims, disconnect_btn_rect_dims,
+            banner_dimensions, clamp_collapsed_x, clamp_expanded_x, clear_btn_rect_dims,
+            close_btn_rect_dims, collapse_btn_rect_dims, disconnect_btn_rect_dims,
         };
         let (bw, bh, cw, ch) = banner_dimensions();
         assert!(cw < bw && ch < bh);
+        let a = clear_btn_rect_dims(bw, bh);
         let d = disconnect_btn_rect_dims(bw, bh);
         let c = collapse_btn_rect_dims(bw, bh);
         let x = close_btn_rect_dims(bw, bh);
 
         // Strictly ordered left-to-right with positive gaps and inside bounds
-        assert!(d.0 > 88 && d.2 < c.0 && c.2 < x.0 && x.2 < bw);
-        for r in [d, c, x] {
+        assert!(a.0 > 88 && a.2 < d.0 && d.2 < c.0 && c.2 < x.0 && x.2 < bw);
+        for r in [a, d, c, x] {
             assert!(r.1 >= 0 && r.3 <= bh && r.0 < r.2 && r.1 < r.3);
         }
 

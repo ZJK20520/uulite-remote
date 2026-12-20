@@ -42,6 +42,7 @@ pub struct LanPeerEntry {
 /// Thread-safe registry of currently active same-LAN peers.
 pub struct LanDiscovery {
     tag: RwLock<String>,
+    key: RwLock<Option<uu_proto::routed::Key>>,
     local_nic: Ipv4Addr,
     entries: RwLock<HashMap<String, LanPeerEntry>>,
 }
@@ -58,6 +59,7 @@ impl LanDiscovery {
     pub fn new(room: &str, secret: &str, local_nic: Ipv4Addr) -> Self {
         Self {
             tag: RwLock::new(compute_lan_tag(room, secret)),
+            key: RwLock::new(uu_proto::routed::room_key(room, secret)),
             local_nic,
             entries: RwLock::new(HashMap::new()),
         }
@@ -67,9 +69,15 @@ impl LanDiscovery {
     /// When `secret` is empty, LAN broadcasting & ingestion are paused so unconfigured
     /// installations never expose themselves or mix with strangers on shared Wi-Fi.
     pub fn update_room(&self, room: &str, secret: &str) {
+        *self.key.write().unwrap() = uu_proto::routed::room_key(room, secret);
         let next = compute_lan_tag(room, secret);
         *self.tag.write().unwrap() = next;
         self.entries.write().unwrap().clear();
+    }
+
+    pub async fn verify_routes(&self, peers: &mut [Peer]) {
+        let key = self.key.read().unwrap().clone();
+        uu_proto::routed::verify_addresses(peers, key).await;
     }
 
     /// Validates an incoming beacon and records the peer if it belongs to the same room.
@@ -252,6 +260,15 @@ impl LanDiscovery {
                     res = rx_sock.recv_from(&mut buf) => {
                         if let Ok((n, from)) = res {
                             let (sid, scode, _) = self_info();
+                            if matches!(from.ip(), IpAddr::V4(ip) if ip.is_private()) {
+                                let reply = me.key.read().unwrap().as_ref().and_then(|key| {
+                                    uu_proto::routed::answer(&buf[..n], key, &sid, quic_port)
+                                });
+                                if let Some(tag) = reply {
+                                    let _ = rx_sock.send_to(tag.as_ref(), from).await;
+                                    continue;
+                                }
+                            }
                             me.ingest_beacon(&buf[..n], from.ip(), &sid, &scode);
                         }
                     }

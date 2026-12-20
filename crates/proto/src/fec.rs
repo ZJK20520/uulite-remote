@@ -135,7 +135,10 @@ pub fn fec_parity_shards(k: usize, loss_pct: u32, is_keyframe: bool) -> usize {
     if k == 0 || k > MAX_DATA_SHARDS || loss_pct < 2 {
         return 0;
     }
-    let p = (loss_pct.min(35) as f64) / 100.0;
+    // Sustained loss can be bursty. Budget extra parity once the measured
+    // loss is high enough that independent-loss sizing misses multi-packet bursts.
+    let burst_margin = if loss_pct >= 8 { 14 } else { 0 };
+    let p = (loss_pct.saturating_add(burst_margin).min(42) as f64) / 100.0;
     let z = if is_keyframe { 3.3 } else { 2.7 };
     let max_m = MAX_PARITY_SHARDS.min(254usize.saturating_sub(k));
     let min_m = if loss_pct <= 5 {
@@ -389,6 +392,8 @@ pub struct FecReassembler {
     gap_started_at: Option<Instant>,
     last_idr_req_at: Option<Instant>,
     gap_grace: Duration,
+    early_idr_grace: Duration,
+    idr_retry: Duration,
     pub total_fec_recovered: u64,
     pub total_fec_dropped: u64,
 }
@@ -410,6 +415,8 @@ impl FecReassembler {
             gap_started_at: None,
             last_idr_req_at: None,
             gap_grace: Duration::from_millis(55),
+            early_idr_grace: Duration::from_millis(55),
+            idr_retry: Duration::from_millis(450),
             total_fec_recovered: 0,
             total_fec_dropped: 0,
         }
@@ -420,6 +427,8 @@ impl FecReassembler {
     /// prematurely drops frames into an IDR-request storm.
     pub fn set_rtt_hint(&mut self, rtt_ms: u64) {
         self.gap_grace = Duration::from_millis(rtt_ms.saturating_mul(2).clamp(75, 180));
+        self.early_idr_grace = Duration::from_millis(rtt_ms.clamp(45, 85));
+        self.idr_retry = Duration::from_millis(rtt_ms.saturating_add(150).clamp(260, 450));
     }
 
     pub fn is_awaiting_idr(&self) -> bool {
@@ -535,12 +544,11 @@ impl FecReassembler {
             // An IDR keyframe resets the GOP cleanly — deliver immediately and discard older gaps!
             let seq = frame.seq;
             self.awaiting_idr = false;
-            self.gap_started_at = None;
             self.pending.retain(|&s, _| s > seq);
             self.ready.retain(|&s, _| s > seq);
             self.last_delivered_seq = seq;
             out.frames.push(frame);
-            self.drain_contiguous_ready(out);
+            self.drain_contiguous_ready(now, out);
             return;
         }
 
@@ -551,9 +559,8 @@ impl FecReassembler {
 
         if self.last_delivered_seq == 0 || frame.seq == self.last_delivered_seq + 1 {
             self.last_delivered_seq = frame.seq;
-            self.gap_started_at = None;
             out.frames.push(frame);
-            self.drain_contiguous_ready(out);
+            self.drain_contiguous_ready(now, out);
         } else if frame.seq > self.last_delivered_seq + 1 {
             self.ready.insert(frame.seq, frame);
             if self.gap_started_at.is_none() {
@@ -563,7 +570,7 @@ impl FecReassembler {
         }
     }
 
-    fn drain_contiguous_ready(&mut self, out: &mut FecOutput) {
+    fn drain_contiguous_ready(&mut self, now: Instant, out: &mut FecOutput) {
         while let Some((&next_seq, _)) = self.ready.iter().next() {
             if next_seq == self.last_delivered_seq + 1 {
                 let f = self.ready.remove(&next_seq).unwrap();
@@ -573,9 +580,9 @@ impl FecReassembler {
                 break;
             }
         }
-        if self.ready.is_empty() {
-            self.gap_started_at = None;
-        }
+        // Advancing the sequence can expose a second gap without another packet
+        // arriving to arm its timeout. Give the new gap a full reorder window.
+        self.gap_started_at = (!self.ready.is_empty()).then_some(now);
     }
 
     fn check_gap_timeout(&mut self, now: Instant, out: &mut FecOutput) {
@@ -596,6 +603,21 @@ impl FecReassembler {
                 .gap_started_at
                 .map(|t| now.saturating_duration_since(t) >= self.gap_grace)
                 .unwrap_or(false);
+
+        // An incomplete FEC frame with later video already arriving cannot
+        // be retransmitted. Ask for an IDR in parallel with reordering and
+        // keep the pending frame until the regular gap deadline.
+        let next_seq = self.last_delivered_seq.saturating_add(1);
+        let incomplete_fec = self.pending.get(&next_seq).is_some_and(|p| {
+            self.max_seen_seq >= next_seq.saturating_add(2)
+                && now.saturating_duration_since(p.first_seen) >= self.early_idr_grace
+        });
+        if incomplete_fec && !self.awaiting_idr && !ready_gap_stale && !oldest_pending_stale
+            && self.last_idr_req_at.is_none_or(|t| now.saturating_duration_since(t) >= self.idr_retry)
+        {
+            self.last_idr_req_at = Some(now);
+            out.request_keyframe = true;
+        }
 
         if (ready_gap_stale || oldest_pending_stale) && !self.awaiting_idr {
             self.awaiting_idr = true;
@@ -627,10 +649,10 @@ impl FecReassembler {
                 out.request_keyframe = true;
             }
         } else if self.awaiting_idr {
-            // Re-request IDR if the previous RequestKeyframe was itself delayed/lost (>450ms).
+            // Retry after allowing the request and replacement frame to cross the link.
             let need_retry = self
                 .last_idr_req_at
-                .map(|t| now.saturating_duration_since(t) >= Duration::from_millis(450))
+                .map(|t| now.saturating_duration_since(t) >= self.idr_retry)
                 .unwrap_or(true);
             if need_retry && self.max_seen_seq > self.last_delivered_seq {
                 self.last_idr_req_at = Some(now);
@@ -645,6 +667,117 @@ impl FecReassembler {
 mod tests {
     use super::*;
     use crate::VideoCodec;
+
+    fn reordered_frame(seq: u64, keyframe: bool) -> VideoFrame {
+        VideoFrame {
+            seq,
+            width: 1280,
+            height: 720,
+            codec: VideoCodec::Hevc,
+            keyframe,
+            ts_us: seq * 16_666,
+            data: vec![7; 3500],
+        }
+    }
+
+    #[test]
+    fn early_idr_request_keeps_reordering_frame_and_does_not_duplicate() {
+        let t = Instant::now();
+        let mut rx = FecReassembler::new();
+        rx.set_rtt_hint(95);
+        rx.on_reliable_frame(reordered_frame(10, true), t);
+        let pending = encode_fec_datagrams(&reordered_frame(11, false), 1020, 11).unwrap();
+        rx.on_fec_datagram(&pending[0], t);
+        for seq in [12, 13] {
+            rx.on_reliable_frame(reordered_frame(seq, false), t + Duration::from_millis(20));
+        }
+
+        assert!(!rx.poll_timeouts(t + Duration::from_millis(84)).request_keyframe);
+        assert!(rx.poll_timeouts(t + Duration::from_millis(85)).request_keyframe);
+        assert!(!rx.is_awaiting_idr());
+        assert!(!rx.poll_timeouts(t + Duration::from_millis(90)).request_keyframe);
+
+        let mut frames = Vec::new();
+        for dg in &pending[1..] {
+            frames.extend(rx.on_fec_datagram(dg, t + Duration::from_millis(92)).frames);
+        }
+        assert_eq!(frames.iter().map(|f| f.seq).collect::<Vec<_>>(), [11, 12, 13]);
+        assert!(!rx.is_awaiting_idr());
+    }
+
+    #[test]
+    fn second_gap_after_reordering_triggers_one_idr_then_recovers() {
+        let t = Instant::now();
+        let mut rx = FecReassembler::new();
+        rx.set_rtt_hint(40); // 80 ms per gap
+        rx.on_reliable_frame(reordered_frame(10, true), t);
+        for seq in [12, 14] {
+            let frame = reordered_frame(seq, false);
+            for dg in encode_fec_datagrams(&frame, 1020, 18).unwrap() {
+                let out = rx.on_fec_datagram(&dg, t + Duration::from_millis(seq));
+                assert!(out.frames.is_empty());
+            }
+        }
+        let now = t + Duration::from_millis(50);
+        let out = rx.on_reliable_frame(reordered_frame(11, false), now);
+        assert_eq!(
+            out.frames.iter().map(|f| f.seq).collect::<Vec<_>>(),
+            [11, 12]
+        );
+        assert_eq!(rx.ready_count(), 1);
+        assert!(!rx
+            .poll_timeouts(now + Duration::from_millis(79))
+            .request_keyframe);
+        let expired = rx.poll_timeouts(now + Duration::from_millis(80));
+        assert!(expired.request_keyframe);
+        assert_eq!(expired.ack_seq, Some(14));
+        assert!(rx.is_awaiting_idr());
+        assert!(!rx
+            .poll_timeouts(now + Duration::from_millis(95))
+            .request_keyframe);
+        let kf = rx.on_reliable_frame(reordered_frame(15, true), now + Duration::from_millis(110));
+        assert_eq!(kf.frames[0].seq, 15);
+        assert!(!rx.is_awaiting_idr());
+        assert!(!rx
+            .poll_timeouts(now + Duration::from_secs(1))
+            .request_keyframe);
+    }
+
+    #[test]
+    fn keyframe_with_buffered_successors_rearms_only_if_a_gap_remains() {
+        for fill_gap in [false, true] {
+            let t = Instant::now();
+            let mut rx = FecReassembler::new();
+            rx.set_rtt_hint(40);
+            rx.on_reliable_frame(reordered_frame(10, true), t);
+            for seq in [13, 15] {
+                let frame = reordered_frame(seq, false);
+                for dg in encode_fec_datagrams(&frame, 1020, 18).unwrap() {
+                    rx.on_fec_datagram(&dg, t + Duration::from_millis(seq));
+                }
+            }
+            let now = t + Duration::from_millis(40);
+            let out = rx.on_reliable_frame(reordered_frame(12, true), now);
+            assert_eq!(
+                out.frames.iter().map(|f| f.seq).collect::<Vec<_>>(),
+                [12, 13]
+            );
+            if fill_gap {
+                let out = rx.on_reliable_frame(
+                    reordered_frame(14, false),
+                    now + Duration::from_millis(50),
+                );
+                assert_eq!(
+                    out.frames.iter().map(|f| f.seq).collect::<Vec<_>>(),
+                    [14, 15]
+                );
+                assert!(rx.ready.is_empty());
+                assert!(rx.gap_started_at.is_none());
+            }
+            let expired = rx.poll_timeouts(now + Duration::from_millis(80));
+            assert_eq!(expired.request_keyframe, !fill_gap);
+        }
+    }
 
     #[test]
     fn test_gf256_field_identities() {

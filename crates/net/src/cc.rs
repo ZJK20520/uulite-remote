@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 use quinn::congestion::{Controller, ControllerFactory, ControllerMetrics};
 use quinn_proto::RttEstimator;
 
+pub(crate) const INITIAL_RTT: Duration = Duration::from_millis(35);
+
 const DEFAULT_INITIAL_WINDOW: u64 = 96 * 1024;
 const DEFAULT_MAX_WINDOW: u64 = 4 * 1024 * 1024;
 const DEFAULT_RECOVER_FLOOR: u64 = 96 * 1024;
@@ -69,6 +71,7 @@ pub struct RealtimeVideoCc {
     last_min_rtt: Duration,
     last_rtt_infl: Duration,
     ca_bytes_acked: u64,
+    has_rtt_sample: bool,
 }
 
 impl RealtimeVideoCc {
@@ -85,9 +88,10 @@ impl RealtimeVideoCc {
             cur_bucket_min_rtt: Duration::from_secs(10),
             prev_bucket_min_rtt: Duration::from_secs(10),
             bucket_started: now,
-            last_min_rtt: Duration::from_millis(35),
+            last_min_rtt: INITIAL_RTT,
             last_rtt_infl: Duration::ZERO,
             ca_bytes_acked: 0,
+            has_rtt_sample: false,
         }
     }
 
@@ -157,6 +161,12 @@ impl RealtimeVideoCc {
         smoothed: Duration,
         min_sample: Duration,
     ) {
+        // Quinn calls the controller before applying the RTT from the current ACK.
+        // The handshake can also infer ACKs without taking an RTT sample.
+        if !self.has_rtt_sample && smoothed == INITIAL_RTT && min_sample == INITIAL_RTT {
+            return;
+        }
+        self.has_rtt_sample = true;
         let min_rtt = self.update_min_rtt(now, smoothed.min(min_sample));
         let rtt_infl = smoothed.saturating_sub(min_rtt);
         self.last_min_rtt = min_rtt;
@@ -261,7 +271,7 @@ impl Controller for RealtimeVideoCc {
                 .max(self.persistent_min_window())
                 .min(self.window);
             self.ssthresh = self.window;
-        } else if self.last_rtt_infl >= trim_thresh {
+        } else if !self.has_rtt_sample || self.last_rtt_infl >= trim_thresh {
             // Genuine router queue congestion (RTT inflated >= baseline-scaled trim_thresh + loss):
             // protective backoff down to `min_window` (32 KB floor prevents total 240 KB/s starvation).
             self.window = (self.window * 82 / 100)
@@ -310,6 +320,23 @@ impl Controller for RealtimeVideoCc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn estimated_handshake_rtt_does_not_enter_the_delay_baseline() {
+        let start = Instant::now();
+        let mut cc = RealtimeVideoCc::new(Arc::new(RealtimeVideoCcConfig::default()), start, 1200);
+        let observed = Duration::from_millis(95);
+        cc.on_ack_sample(start + observed, start, 1200, false, INITIAL_RTT, INITIAL_RTT);
+        assert!(!cc.has_rtt_sample);
+        cc.on_ack_sample(start + observed * 2, start + observed, 1200, false, observed, observed);
+        assert_eq!(cc.last_min_rtt, observed);
+        assert_eq!(cc.last_rtt_infl, Duration::ZERO);
+        cc.on_congestion_event(start + observed * 3, start + observed * 2, false, 1200);
+        assert!(cc.window() >= 80 * 1024);
+        // A genuine 35 ms minimum must still count after measurements start.
+        cc.on_ack_sample(start + observed * 4, start + observed * 3, 1200, false, INITIAL_RTT, INITIAL_RTT);
+        assert_eq!(cc.last_min_rtt, INITIAL_RTT);
+    }
 
     #[test]
     fn test_realtime_cc_never_collapses_to_2kb_and_recovers_when_app_limited() {

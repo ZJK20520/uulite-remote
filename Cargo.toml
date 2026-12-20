@@ -10,7 +10,7 @@ members = [
 exclude = ["crates/android-core"]
 
 [workspace.package]
-version = "3.9.29"
+version = "3.9.30"
 edition = "2021"
 
 [workspace.dependencies]

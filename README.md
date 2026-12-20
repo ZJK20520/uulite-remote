@@ -127,10 +127,10 @@ flowchart LR
         UI <--> QCli
     end
 
-    subgraph Net["直连优先 · 纯 P2P 可选"]
+    subgraph Net["仅直连 · 纯 P2P"]
         LAN["局域网物理网卡直连 (&lt;1ms)"]
         V6["公网 IPv6 UDP 直连"]
-        ET["EasyTier NAT 打洞<br/>(UU_ALLOW_RELAY=false 可禁中继)"]
+        ET["EasyTier NAT 打洞直连"]
         SIG["uu-relay-server<br/>轻量 Rust 信令与房间鉴权"]
     end
 
@@ -173,7 +173,21 @@ flowchart LR
 
 服务端由两个轻量组件组成（部署前请在云服务器安全组放行 **`8090/tcp`** 与 **`11010/tcp+udp`**）：
 - **`uu-relay-server`**（纯 Rust，~850 KB 压缩包）：设备注册、房间密钥鉴权、公网 IPv6 与虚拟 IP 协调。
-- **`EasyTier`**（独立进程）：公网 NAT 打洞与可选中继兜底。
+- **`EasyTier`**（独立进程）：公网 NAT 打洞。UDP 优先，TCP 也只允许点对点连接。
+
+### 3.9.30 直连策略与旧版升级
+
+Windows 两端升级后，文件通过独立低优先级 QUIC 流分块上传和下载。点击“停止传输”会清空等待队列并保留未完成的分块。重新选择同名、同大小文件可续传，前缀不一致时从头开始。保存前校验 SHA-256。超过 24 MiB 的上传只保存在远端共享目录，避免重复占用桌面磁盘。旧版对端单文件上限 24 MiB。
+
+Windows 客户端使用带 `uulite-nat3.2` 后缀的 EasyTier 2.6.4 核心。它保留迟到 STUN 回包的处理修复，并在冷启动时提前检查可直连的对端。构建脚本从固定源码编译[补丁](tools/easytier/nat3-windows.patch)。首次构建需要 Git、Rust GNU 工具链和 MinGW-w64。
+
+Windows 下运行 `python tools/test-direct-only.py dist-v3` 可验证协调节点无法转发业务包、UDP 和 TCP 直连在协调节点关闭后仍能传输。双击 `tools/test-nat3.cmd` 可以在单机模拟两侧的端口受限型 NAT。见[双 NAT3 验收与版本对照](docs/NAT3-验收.md)。
+
+
+- 服务器负责注册、发现、心跳和协商。会话期间仍有控制信令，桌面、音频、输入、剪贴板和文件只经两端直连。旧的 UU_ALLOW_RELAY=true 和 Android 强制中继偏好不再生效。直连失败会提示重试。
+- 升级两端客户端。服务器也要更新协调节点配置。Docker 部署从 deploy 目录执行 `docker compose up -d --build --force-recreate`。systemd 部署使用新版模板或脚本重新部署，重启会中断当前连接。手动编译中心服时还要配置 EasyTier，见 `deploy/uulite-et.service`。
+- 协调节点使用独立网络名、无业务虚拟 IP、空转发白名单，只放行对等节点 RPC。仅修改中心服返回值无法更改旧的 EasyTier 节点配置。检查 /health 中的 allow_relay=false，并核对协调节点参数。
+- “在线”表示注册成功。未建立直连时，即使能看到对端，也不会通过服务器发送画面。两端网络均无法建立直连时仍可能连接失败。
 
 ### 方案 A：Docker Compose 一键部署（推荐）
 ```bash
@@ -192,11 +206,7 @@ curl http://127.0.0.1:8090/health
 ### 方案 B：Linux VPS 一键脚本（自动拉取 GitHub Releases 预编译服务端）
 在 Linux 服务器以 `root` 运行：
 ```bash
-# 标准模式（P2P 优先 + 中继兜底）
 bash deploy/deploy_server.sh "<房间号>" "<强密钥>" "<服务器公网IP>"
-
-# 纯 P2P 模式（服务端仅负责信令与打洞，零视频流量中继）
-UU_ALLOW_RELAY=false bash deploy/deploy_server.sh "<房间号>" "<强密钥>" "<服务器公网IP>"
 ```
 > 脚本会自动配置 `systemd` 托管、以 `chmod 640` 将密钥独立写入 `/etc/uulite/server.env`，并在结束时直接生成 **`uulite://...` 一键导入配置码**，粘贴进 PC / Android 客户端即可完成配置。
 
@@ -210,7 +220,7 @@ UU_ADDR=0.0.0.0:8090 \
 UU_ROOM=my-home-room \
 UU_SECRET=your-strong-secret \
 UU_ET_PEER=tcp://YOUR_PUBLIC_IP:11010 \
-UU_ALLOW_RELAY=true \
+UU_ALLOW_RELAY=false \
 ./target/release/uu-relay-server
 ```
 
@@ -226,7 +236,7 @@ UU_ALLOW_RELAY=true \
 ```powershell
 # 全量单测 + Release 编译 + 打包公开通用安装包（零写死服务器/密钥）
 powershell -ExecutionPolicy Bypass -File tools\package-v3.ps1 -Mode public
-# 产物：out\UULite-v3.9.29-Setup.exe
+# 产物：out\UULite-v3.9.30-Setup.exe
 ```
 
 <details>
@@ -234,7 +244,7 @@ powershell -ExecutionPolicy Bypass -File tools\package-v3.ps1 -Mode public
 
 #### 1. 静默命令行预配安装
 ```powershell
-.\UULite-v3.9.29-Setup.exe /VERYSILENT /SERVER=http://your-vps:8090 /ROOM=my-room /SECRET=your-secret
+.\UULite-v3.9.30-Setup.exe /VERYSILENT /SERVER=http://your-vps:8090 /ROOM=my-room /SECRET=your-secret
 ```
 
 #### 2. 打包个人私有预配安装包（自用双击即连）

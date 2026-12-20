@@ -40,6 +40,7 @@ enum UiEvent {
     PrivacyWallpaper { data_url: String },
     ActiveViewers(String),
     UpdateResult { json: String, manual: bool },
+    IncomingDiagnostics(String),
 }
 
 #[cfg(windows)]
@@ -88,13 +89,13 @@ struct ActiveViewerEntry {
 fn serialize_active_viewers(map: &HashMap<String, ActiveViewerEntry>) -> String {
     let mut obj = serde_json::Map::new();
     for (k, v) in map {
-        let state = crate::viewer::query_viewer_state_by_pid(v.pid);
+        let (state, live_view_only) = crate::viewer::query_viewer_state_by_pid(v.pid);
         obj.insert(
             k.clone(),
             serde_json::json!({
                 "peer_id": v.peer_id,
                 "peer_name": v.peer_name,
-                "view_only": v.view_only,
+                "view_only": live_view_only.unwrap_or(v.view_only),
                 "pid": v.pid,
                 "state": state,
             }),
@@ -866,6 +867,14 @@ pub fn run(start_minimized: bool) -> Result<()> {
                     let dark = msg.body.eq_ignore_ascii_case("dark");
                     let _ = proxy.send_event(UiEvent::SetTheme(dark));
                 }
+                "read_incoming_diagnostics" => {
+                    let path = default_config_path().with_file_name("uulite.log");
+                    let payload = match crate::incoming_diagnostics::read_recent(&path) {
+                        Ok(rows) => serde_json::json!({"rows": rows}),
+                        Err(e) => serde_json::json!({"unavailable": if e.kind() == std::io::ErrorKind::NotFound { "missing" } else { "unreadable" }}),
+                    };
+                    let _ = proxy.send_event(UiEvent::IncomingDiagnostics(payload.to_string()));
+                }
                 "load_ui_wallpaper" => {
                     let p = custom_ui_wallpaper_path();
                     if let Ok(raw) = std::fs::read_to_string(&p) {
@@ -1302,11 +1311,9 @@ pub fn run(start_minimized: bool) -> Result<()> {
                         (Some(la), Some(qa)) if la != qa => (la, Some(qa)),
                         (Some(la), _) => (la, None),
                         (None, Some(qa)) => {
-                            // If connecting to an EasyTier WAN peer (`127.0.0.1:300xx`), probe direct
-                            // native IPv6 QUIC first (via EasyTier live peer table OR center-server ipv6_addr)
-                            // to bypass EasyTier smoltcp + double encryption, falling back cleanly if filtered.
+                            // The viewer refreshes live EasyTier routes off the UI thread.
                             if qa.ip().is_loopback() && (30001..=30254).contains(&qa.port()) {
-                                if let Some(v6) = crate::et::lookup_peer_direct_ipv6(qa.port(), quic_port).or(ipv6_opt) {
+                                if let Some(v6) = ipv6_opt {
                                     (v6, Some(qa))
                                 } else {
                                     (qa, None)
@@ -1349,6 +1356,13 @@ pub fn run(start_minimized: bool) -> Result<()> {
                         if let Some(fb) = fallback {
                             cmd.args(["--fallback", &fb.to_string()]);
                         }
+                        // Do not drop this peer's registered IPv6 address when
+                        // LAN and the overlay already occupied the two CLI slots.
+                        cmd.env_remove("UULITE_NATIVE_V6_CANDIDATE");
+                        if let Some(candidate) = ipv6_opt.filter(|a| *a != primary) {
+                            cmd.env("UULITE_NATIVE_V6_CANDIDATE", candidate.to_string());
+                        }
+                        cmd.env("UULITE_QUIC_PORT", quic_port.to_string());
                         cmd.env("UULITE_PEER_ID", &peer_key);
                         if !msg.title.trim().is_empty() {
                             cmd.env("UULITE_PEER_NAME", msg.title.trim());
@@ -1548,6 +1562,11 @@ pub fn run(start_minimized: bool) -> Result<()> {
                         "if(window.__onActiveViewers)window.__onActiveViewers({json});"
                     );
                     let _ = webview.evaluate_script(&js);
+                }
+                UiEvent::IncomingDiagnostics(payload) => {
+                    let _ = webview.evaluate_script(&format!(
+                        "window.updateIncomingDiagnostics?.({payload});"
+                    ));
                 }
                 UiEvent::UpdateResult { json, manual } => {
                     let js = format!(

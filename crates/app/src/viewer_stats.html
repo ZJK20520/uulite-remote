@@ -331,9 +331,15 @@ window.__updateStats = function(s) {
     ? `画面静止 · ${renTxt}`
     : `帧龄 ${s.age_ms || 0}ms · ${renTxt}`;
 
-  let diagTxt = "状态良好";
+  let diagTxt = !idleScreen && s.p99 ? "P95/99 " + s.p95 + "/" + s.p99 + "ms" : "状态良好";
   let diagCls = "";
-  if (s.rtt > 120 || s.jitter > 35) {
+  if (s.local_drops > 0) {
+    diagTxt = "本地丢包 " + s.local_drops;
+    diagCls = "bad";
+  } else if (s.decode_wait_ms > 30) {
+    diagTxt = "解码排队 " + s.decode_wait_ms + "ms";
+    diagCls = "warn";
+  } else if (s.rtt > 120 || s.jitter > 35) {
     diagTxt = "网络延迟波动";
     diagCls = "bad";
   } else if (capMs + encMs > 28) {

@@ -791,26 +791,11 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
 }
 :root[data-theme="dark"] .uu-conn-bar__btn:hover{background:rgba(220,38,38,.25);border-color:#EF4444;color:#FCA5A5}
 
-.preview.is-connected .preview__wall,
-.preview.is-connected .preview__bg{filter:blur(7px) brightness(.45);transform:scale(1.04)}
-.preview.is-connected .preview__enter{display:none}
-.preview__connected{
-  position:absolute;inset:0;z-index:4;
-  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;
-  background:rgba(10,14,22,.48);
-  color:#E2E8F0;text-align:center;
-}
-.preview__connected-ic{
-  width:56px;height:56px;color:rgba(226,232,240,.85);
-}
-.preview__connected-txt{font:500 13.5px/1.2 var(--font);color:rgba(241,245,249,.88)}
-.preview__connected-btn{
-  height:36px;padding:0 22px;border:0;border-radius:7px;
-  background:#2563EB;color:#FFFFFF;font:600 13.5px/1 var(--font);
-  cursor:pointer;box-shadow:0 6px 18px rgba(37,99,235,.42);
-  transition:background .14s,transform .12s;
-}
-.preview__connected-btn:hover{background:#1D4ED8;transform:translateY(-1px)}
+.preview.has-viewer .preview__enter{display:none}
+.uu-conn-bar__btn.is-primary{background:#2563EB;color:#fff;border-color:#2563EB}
+.uu-conn-bar__btn.is-primary:hover{background:#1D4ED8;border-color:#1D4ED8;color:#fff}
+.uu-conn-bar.is-pending .uu-conn-bar__tag{color:var(--t2)}
+.uu-conn-bar.is-failed .uu-conn-bar__tag{color:var(--t1)}
 .priv-wp-thumb{
   width:46px;height:28px;border-radius:6px;object-fit:cover;
   border:1px solid var(--line-strong);background:#0F172A;flex:none;
@@ -1466,6 +1451,10 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
             <svg class="ic"><use href="#i-link"/></svg>
             <span>远程协助 / 直连</span>
           </div>
+          <div class="nav-item" id="navIncomingDiagnostics" role="button" tabindex="0">
+            <svg class="ic"><use href="#i-info"/></svg>
+            <span data-i18n="被控诊断">被控诊断</span>
+          </div>
           <div class="nav-item" id="navSettings">
             <svg class="ic"><use href="#i-settings"/></svg>
             <span>偏好与安全设置</span>
@@ -1849,7 +1838,7 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
             <div class="net-form">
               <div class="net-form__head">
                 <div>
-                  <div class="net-form__title">自建中继服务器与房间配置</div>
+                  <div class="net-form__title">自建信令服务器与房间配置</div>
                   <div class="net-form__sub" id="netServerSub">中心服留空即启用纯局域网/IP 直连模式；修改保存后立即热重载，无需重启服务</div>
                 </div>
                 <span class="badge soft" id="netModeBadge">检测中</span>
@@ -2200,6 +2189,23 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
 </div>
 
 <!-- 关于弹窗 -->
+<div class="overlay" id="incomingDiagnosticsModal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="incomingDiagnosticsTitle" style="width:min(760px,calc(100vw - 32px))">
+    <div class="modal__head">
+      <h2 id="incomingDiagnosticsTitle" data-i18n="被控诊断">被控诊断</h2>
+      <button class="x" id="incomingDiagnosticsX" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="modal__body">
+      <p id="incomingDiagnosticsStatus" style="color:var(--t2);margin:0 0 12px" role="status"></p>
+      <pre id="incomingDiagnosticsLog" tabindex="0" style="margin:0;padding:12px;border-radius:8px;background:var(--bg2);color:var(--t1);font:12px/1.7 var(--mono);height:min(42vh,360px);overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+    </div>
+    <div class="modal__foot">
+      <button class="btn" id="incomingDiagnosticsRefresh" data-i18n="刷新诊断">刷新诊断</button>
+      <div class="grow"></div>
+      <button class="btn primary" id="incomingDiagnosticsOk" data-i18n="确定">确定</button>
+    </div>
+  </div>
+</div>
 <div class="overlay" id="aboutModal">
   <div class="modal" style="width:420px">
     <div class="modal__head">
@@ -2517,6 +2523,8 @@ const I18N_EN = {
   "被控中": "Controlling",
   "观看中": "Watching",
   "本机正在控制此电脑": "This PC is controlling this host",
+  "查看原因": "View Details",
+  "控制中": "Controlling",
   "本机正在观看此电脑": "This PC is watching this host",
   "断开所有远控": "Disconnect",
   "收起": "Collapse",
@@ -2544,7 +2552,7 @@ const I18N_EN = {
   "主页面外观：自定义壁纸 / 液态玻璃": "Main Page: Wallpaper / Liquid Glass",
   "界面语言 / Language": "Language / 界面语言",
   "切换简体中文或英文界面（即时生效并同步至远控窗口）": "Switch between Chinese and English UI (applies immediately)",
-  "纯 P2P（服务端已禁中继）": "Pure P2P (Server Relay Off)",
+  "纯 P2P（仅直连）": "Pure P2P (Direct Only)",
   "保存并立即生效": "Save & Apply",
   "一键导入配置": "Import Config",
   "复制分享码": "Copy Share URI",
@@ -2563,7 +2571,7 @@ const I18N_EN = {
   "默认目标帧率": "Default Target FPS",
   "默认视频码率上限": "Default Bitrate Cap",
   "画质超分锐化（1K↔2K 清晰增强）": "Super-Res Sharpening (1K↔2K CAS)",
-  "自建中继服务器与房间配置": "Self-Hosted Signaling Server & Room",
+  "自建信令服务器与房间配置": "Self-Hosted Signaling Server & Room",
   "EasyTier 组网状态": "EasyTier Mesh Status",
   "物理网卡隔离（绕过代理 / TUN）": "Physical NIC Isolation (Bypass Proxy/TUN)",
   "硬件编解码器": "Hardware Codecs",
@@ -2577,6 +2585,8 @@ const I18N_EN = {
   "打开发布页": "Open Releases",
   "软件版本与在线更新": "Version & Updates",
   "关于 UU Lite 远程": "About UU Lite Remote",
+  "被控诊断": "Incoming Session Diagnostics",
+  "刷新诊断": "Refresh diagnostics",
   "确定": "OK",
 };
 function t(zh) {
@@ -3166,8 +3176,8 @@ function fmtTunnelInfo(p) {
   if (tp === "udp6") return { short: "P2P UDP6", full: "P2P UDP6 直连", warn: false };
   if (tp === "udp") return { short: "P2P UDP", full: "P2P UDP 直连", warn: false };
   if (tp === "quic" || tp === "quic6") return { short: "P2P QUIC", full: "P2P QUIC 直连", warn: false };
-  if (tp === "tcp" || tp === "tcp6") return { short: "P2P TCP", full: "P2P TCP（易卡顿，建议两端升级或开启 IPv6）", warn: true };
-  if (tp === "relay") return { short: "中继", full: "中继转发", warn: true };
+  if (tp === "tcp" || tp === "tcp6") return { short: "P2P TCP", full: "P2P TCP 直连", warn: true };
+  if (tp === "relay") return { short: "待直连", full: "仅发现协调路径，等待 P2P 直连", warn: true };
   return null;
 }
 
@@ -3407,7 +3417,7 @@ function renderDevice() {
     deviceSig = emptyKey;
     const h3 = lanOnly ? "当前为纯局域网 / 直连模式" : "暂未发现房间内其他设备";
     const tip = lanOnly
-      ? "在同一局域网的另一台电脑上填写相同的「房间号」与「房间密钥」即可自动发现，也可随时配置自建中继服务器实现跨网远控。"
+      ? "在同一局域网的另一台电脑上填写相同的「房间号」与「房间密钥」即可自动发现，也可随时配置自建信令服务器实现跨网远控。"
       : "在另一台电脑安装本软件并填写相同的中心服务器、房间号与密钥即可自动上线，也可直接通过 IP:端口 发起连接。";
     pane.innerHTML = `<div class="empty">
       <svg viewBox="0 0 96 96"><rect x="12" y="22" width="30" height="22" rx="4"/><rect x="54" y="52" width="30" height="22" rx="4"/><path d="M46 33h6v19h-3" stroke-dasharray="3 4"/><path d="M18 54h18M58 80h16"/></svg>
@@ -3456,14 +3466,14 @@ function renderDevice() {
     metaParts.push(`<span class="folder-tag-pill" id="btnPeerFolderTag" title="点击切换设备分组" style="color:${esc(pf.color)};border-color:${esc(pf.color)}44;background:${esc(pf.color)}12">${ico("folder")}${esc(pf.name)}</span>`);
   }
   if (!d.lan_only_mode && !allowRelay) {
-    metaParts.push(`<span class="meta-pill p2p">${esc(t("纯 P2P（服务端已禁中继）"))}</span>`);
+    metaParts.push(`<span class="meta-pill p2p">${esc(t("纯 P2P（仅直连）"))}</span>`);
   }
   if (p.online) {
     const ti = fmtTunnelInfo(p);
     if (lanAddr) metaParts.push(`<span class="meta-pill lan">局域网直连 · ${esc(lanAddr.split(":")[0])}</span>`);
-    else if (p.ipv6_addr) metaParts.push(`<span class="meta-pill lan">IPv6 UDP 直连</span>`);
+    else if (p.ipv6_addr) metaParts.push(`<span class="meta-pill lan">IPv6 候选地址</span>`);
     else if (etOn && ti) metaParts.push(`<span class="meta-pill ${ti.warn ? "warn" : "p2p"}">${esc(ti.full)} · ${esc(p.virtual)}</span>`);
-    else if (etOn) metaParts.push(`<span class="meta-pill p2p">P2P 隧道 · ${esc(p.virtual)}</span>`);
+    else if (etOn) metaParts.push(`<span class="meta-pill p2p">等待 P2P 直连 · ${esc(p.virtual)}</span>`);
     else if (addr) metaParts.push(`<span class="meta-pill">${esc(addr)}</span>`);
     const effRtt = (hi && hi.rtt_ms != null) ? hi.rtt_ms : (p.tunnel_rtt_ms > 0 ? p.tunnel_rtt_ms : null);
     if (effRtt != null) {
@@ -3539,40 +3549,21 @@ function renderDevice() {
     ? `<button class="action primary" data-a="enter">${ico("play")}${esc(t("进入桌面"))}</button>`
     : `<button class="action primary" data-a="wol">${ico("power")}${esc(t("远程开机 (WoL)"))}</button>`;
 
-  const avState = av ? (av.state || "connected") : "";
-  const uuConnBarHtml = av ? (avState === "connected" ? `
-    <div class="uu-conn-bar">
-      <span class="uu-conn-bar__tag">
-        <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M8 20h8"/><path d="M9.5 11.5a3.5 3.5 0 0 1 5 0"/></svg>
-        ${esc(av.view_only ? t("观看中") : t("被控中"))}
-      </span>
+  const avState = av ? (av.state || "connecting") : "";
+  const hasLiveViewer = !!av;
+  const avConnected = avState === "connected";
+  const avFailed = avState === "failed";
+  const sessionLabel = avConnected ? t(av.view_only ? "观看中" : "控制中")
+    : avFailed ? t("未连接") : t("连接中");
+  const sessionDetail = avConnected ? t(av.view_only ? "本机正在观看此电脑" : "本机正在控制此电脑")
+    : avFailed ? t("远控窗口提示连接失败或被拒绝") : t("正在建立远程连接...");
+  const uuConnBarHtml = av ? `
+    <div class="uu-conn-bar ${avConnected ? "is-active" : avFailed ? "is-failed" : "is-pending"}" role="status">
+      <span class="uu-conn-bar__tag">${esc(sessionLabel)}</span>
       <span class="uu-conn-bar__sep"></span>
-      <span class="uu-conn-bar__desc">${esc(av.view_only ? t("本机正在观看此电脑") : t("本机正在控制此电脑"))}</span>
-      <button class="uu-conn-bar__btn" id="btnClosePeerViewer">${esc(t("断开所有远控"))}</button>
-    </div>` : avState === "connecting" ? `
-    <div class="uu-conn-bar">
-      <span class="uu-conn-bar__tag">${esc(t("连接中"))}</span>
-      <span class="uu-conn-bar__sep"></span>
-      <span class="uu-conn-bar__desc">${esc(t("正在建立远程连接..."))}</span>
-      <button class="uu-conn-bar__btn" id="btnClosePeerViewer">${esc(t("取消连接"))}</button>
-    </div>` : `
-    <div class="uu-conn-bar">
-      <span class="uu-conn-bar__tag">${esc(t("未连接"))}</span>
-      <span class="uu-conn-bar__sep"></span>
-      <span class="uu-conn-bar__desc">${esc(t("远控窗口提示连接失败或被拒绝"))}</span>
-      <button class="uu-conn-bar__btn" id="btnClosePeerViewer">${esc(t("关闭窗口"))}</button>
-    </div>`) : "";
-
-  const previewConnectedHtml = (av && avState !== "failed") ? `
-    <div class="preview__connected">
-      <svg class="preview__connected-ic" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M16 14a11 11 0 0 1 16 0"/>
-        <path d="M19.5 18.5a6.5 6.5 0 0 1 9 0"/>
-        <rect x="8" y="21" width="32" height="18" rx="4"/>
-        <path d="M18 43h12"/>
-      </svg>
-      <div class="preview__connected-txt">${esc(avState === "connecting" ? t("正在建立远程连接...") : t("已建立远程连接"))}</div>
-      <button class="preview__connected-btn" id="btnFocusPeerViewer">${esc(t("显示远控窗口"))}</button>
+      <span class="uu-conn-bar__desc">${esc(sessionDetail)}</span>
+      ${(avConnected || avFailed) ? `<button class="uu-conn-bar__btn is-primary" id="btnFocusPeerViewer">${esc(t(avFailed ? "查看原因" : "显示远控窗口"))}</button>` : ""}
+      <button class="uu-conn-bar__btn" id="btnClosePeerViewer">${esc(t(avConnected ? "断开连接" : avFailed ? "关闭窗口" : "取消连接"))}</button>
     </div>` : "";
 
   pane.innerHTML = `
@@ -3598,9 +3589,8 @@ function renderDevice() {
 
     <div class="hero-wrap">
       ${heroGlow}
-      <div class="preview ${p.online ? "" : "is-offline"} ${av ? "is-connected" : ""}" id="previewBox">
+      <div class="preview ${p.online ? "" : "is-offline"} ${hasLiveViewer ? "has-viewer" : ""}" id="previewBox">
         ${previewVisual}
-        ${previewConnectedHtml}
         <div class="preview__enter">
           <span class="preview__cta">${ico("play")} ${esc(t("点击进入远程桌面"))}</span>
         </div>
@@ -3612,9 +3602,9 @@ function renderDevice() {
     </div>
 
     <div class="actions">
-      ${primaryAct}
-      <button class="action" data-a="watch" ${p.online ? "" : "disabled"}>${ico("eye")}${esc(t("观看模式"))}</button>
-      <button class="action" data-a="quality" ${p.online ? "" : "disabled"}>${ico("sliders")}${esc(t("画质帧率"))}</button>
+      ${hasLiveViewer ? "" : primaryAct}
+      ${hasLiveViewer ? "" : `<button class="action" data-a="watch" ${p.online ? "" : "disabled"}>${ico("eye")}${esc(t("观看模式"))}</button>`}
+      <button class="action" data-a="quality" ${p.online && !hasLiveViewer ? "" : "disabled"}>${ico("sliders")}${esc(t("画质帧率"))}</button>
       <button class="action" data-a="folder">${ico("folder")}${esc(t("传输目录"))}</button>
       <button class="action" data-a="more">${ico("grid")}${esc(t("更多"))}</button>
     </div>
@@ -3713,11 +3703,11 @@ function renderDevice() {
     if (wImg.complete) syncWallFit();
   }
   $("previewBox").onclick = () => {
-    if (!p.online) return;
     if (av) {
       sendIpc({ action: "focus_viewer", peer_id: p.id });
       return;
     }
+    if (!p.online) return;
     if (state.prefs.quickConnect) launchViewer(addr, { peer_id: p.id, view_only: false, lan_addr: lanAddr, pin_required: pinReq });
     else openQualModal(p, false);
   };
@@ -3965,6 +3955,78 @@ $("qualGo").onclick = () => {
   if (state.modalPeer) launchViewer(getPeerAddr(state.modalPeer), Object.assign({}, q, { view_only: state.modalViewOnly, lan_addr: state.modalPeer.lan_addr || "" }));
 };
 $("qualX").onclick = $("qualCancel").onclick = () => $("qualModal").classList.remove("open");
+const incomingDiagModal = $("incomingDiagnosticsModal");
+const incomingDiagLog = $("incomingDiagnosticsLog");
+const incomingDiagStatus = $("incomingDiagnosticsStatus");
+const incomingMetricLabels = {
+  rtt: ["往返延迟", "RTT", " ms"],
+  base: ["基线延迟", "Base RTT", " ms"],
+  live_kbps: ["发送目标码率", "Target bitrate", " kbps"],
+  subscriber_q_max: ["最大排队", "Max queue", " ms"],
+  ack_wait_max: ["最长 ACK 等待", "Max ACK wait", " ms"],
+  fec_loss: ["FEC 丢包", "FEC loss", "%"],
+  sent: ["窗口内已发送帧", "Frames sent", ""],
+  lost_total: ["累计丢包", "Total lost packets", ""],
+};
+const incomingEventLabels = {
+  started: ["会话开始", "Session started"],
+  video: ["本机发送", "Host send"],
+  disconnected: ["对方已断开", "Peer disconnected"],
+  error: ["会话异常结束", "Session ended with an error"],
+};
+const incomingDiagEn = () => state.lang === "en";
+function refreshIncomingDiagnostics() {
+  if (incomingDiagModal.classList.contains("open") && !document.hidden) {
+    sendIpc({action: "read_incoming_diagnostics"});
+  }
+}
+function openIncomingDiagnostics() {
+  incomingDiagLog.textContent = "";
+  incomingDiagStatus.textContent = incomingDiagEn() ? "Reading local diagnostics…" : "正在读取本机诊断…";
+  incomingDiagModal.classList.add("open");
+  $("incomingDiagnosticsX").focus();
+  refreshIncomingDiagnostics();
+}
+function closeIncomingDiagnostics() {
+  if (!incomingDiagModal.classList.contains("open")) return;
+  incomingDiagModal.classList.remove("open");
+  $("navIncomingDiagnostics").focus();
+}
+window.updateIncomingDiagnostics = ({rows, unavailable}) => {
+  if (!incomingDiagModal.classList.contains("open")) return;
+  const en = incomingDiagEn();
+  if (unavailable || !Array.isArray(rows) || rows.length === 0) {
+    incomingDiagLog.textContent = "";
+    incomingDiagStatus.textContent = unavailable === "unreadable"
+      ? (en ? "Cannot read the local service log. Check file permissions." : "读不到本机服务日志，请检查读取权限。")
+      : (en ? "No recent incoming session records. Try after another computer connects to this one." : "暂无近期被控会话记录。等其他电脑连进来后再看。");
+    return;
+  }
+  incomingDiagStatus.textContent = en
+    ? "Recent incoming sessions · Local time · Host-side data only"
+    : "近期被控会话 · 本机时间 · 只显示本机记录，不读取对方电脑的日志";
+  const next = rows.map(row => {
+    const ts = new Date(row.utc);
+    const when = Number.isNaN(ts.getTime()) ? row.utc : ts.toLocaleString(en ? "en" : "zh-CN", {hour12:false});
+    const event = incomingEventLabels[row.kind]?.[en ? 1 : 0] ?? "";
+    const metrics = row.metrics.map(([key, value]) => {
+      const label = incomingMetricLabels[key];
+      return label ? label[en ? 1 : 0] + " " + value + label[2] : "";
+    }).filter(Boolean);
+    return "[" + when + "] #" + row.sid + "  " + event + (metrics.length ? "\n" + metrics.join(" · ") : "");
+  }).join("\n\n");
+  if (incomingDiagLog.textContent !== next && !incomingDiagLog.contains(window.getSelection()?.anchorNode)) {
+    incomingDiagLog.textContent = next;
+  }
+};
+$("navIncomingDiagnostics").onclick = openIncomingDiagnostics;
+$("navIncomingDiagnostics").onkeydown = e => {
+  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openIncomingDiagnostics(); }
+};
+$("incomingDiagnosticsX").onclick = $("incomingDiagnosticsOk").onclick = closeIncomingDiagnostics;
+$("incomingDiagnosticsRefresh").onclick = refreshIncomingDiagnostics;
+setInterval(refreshIncomingDiagnostics, 5000);
+
 $("aboutX").onclick = $("aboutOk").onclick = () => $("aboutModal").classList.remove("open");
 
 /* Remote assist */
@@ -4547,7 +4609,7 @@ function renderNetInfo() {
     $("netEtBadge").className = d.et_running ? "badge on" : "badge warn";
     const pureP2p = d.allow_relay === false;
     $("netEtDesc").textContent = d.et_running
-      ? (pureP2p ? "EasyTier 纯 P2P 隧道在线（服务端已禁止中继转发）" : "EasyTier 无虚拟网卡 P2P 隧道在线")
+      ? (pureP2p ? "EasyTier 已启动，仅允许直连" : "EasyTier 无虚拟网卡 P2P 隧道在线")
       : "等待中心服分配虚拟 IP 与打洞节点...";
   }
   $("netNicVal").textContent = d.physical_nic || "--";
@@ -4664,6 +4726,7 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (e.key === "Escape") {
+    closeIncomingDiagnostics();
     $("qualModal").classList.remove("open");
     $("aliasModal").classList.remove("open");
     $("folderModal").classList.remove("open");

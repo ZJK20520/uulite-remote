@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# UU Lite v3 纯 Rust 服务端一键部署脚本（Linux VPS：uu-relay-server + EasyTier 中继节点）
+# UU Lite v3 纯 Rust 服务端一键部署脚本（Linux VPS：uu-relay-server + EasyTier 协调节点）
 # 用法（在 Linux 服务器以 root 运行）：
 #   bash deploy_server.sh <room> <room_secret> <public_ip>
 #
 # 可选环境变量：
 #   UU_RELEASE_REPO="owner/repo"   # 若未手动放置二进制，自动从 GitHub Releases 下载预编译包
 #   CENTER_PORT=8090               # 信令服端口（默认 8090）
-#   ET_PORT=11010                  # EasyTier 打洞/中继端口（默认 11010）
+#   ET_PORT=11010                  # EasyTier 协调端口（默认 11010）
 #   UU_VPN_PREFIX=10.144.30        # EasyTier 虚拟网段前缀
-#   UU_ALLOW_RELAY=true            # true=P2P优先+中继兜底；false=纯P2P禁止服务器中继流量
 set -euo pipefail
 
 ROOM="${1:?用法: bash deploy_server.sh <room> <room_secret> <public_ip>}"
@@ -23,7 +22,6 @@ SVC_USER="uulite"
 CENTER_PORT="${CENTER_PORT:-8090}"
 ET_PORT="${ET_PORT:-11010}"
 VPN_PREFIX="${UU_VPN_PREFIX:-10.144.30}"
-ALLOW_RELAY="${UU_ALLOW_RELAY:-true}"
 RELEASE_REPO="${UU_RELEASE_REPO:-ZJK20520/uulite-remote}"
 
 ARCH_RAW="$(uname -m)"
@@ -46,12 +44,12 @@ UU_ROOM=${ROOM}
 UU_SECRET=${SECRET}
 UU_ET_PEER=tcp://${PUBIP}:${ET_PORT}
 UU_VPN_PREFIX=${VPN_PREFIX}
-UU_ALLOW_RELAY=${ALLOW_RELAY}
+UU_ALLOW_RELAY=false
 EOF
 chown root:"$SVC_USER" "$ENV_FILE"
 chmod 640 "$ENV_FILE"
 
-# 3. 安装 EasyTier 中继节点二进制
+# 3. 安装 EasyTier 协调节点二进制
 if [ ! -x "$ET_DIR/easytier-core" ]; then
   echo "==> 下载 EasyTier ${ET_VER} (${ARCH})..."
   tmp=$(mktemp -d)
@@ -88,15 +86,11 @@ if [ ! -x "$APP_DIR/bin/uu-relay-server" ]; then
   fi
 fi
 
-# 5. systemd: EasyTier 节点（UU_ALLOW_RELAY=false 时仅转发打洞控制信令，零视频流量中继）
-if [ "${ALLOW_RELAY}" = "false" ] || [ "${ALLOW_RELAY}" = "0" ]; then
-  ET_EXEC_ARGS="--network-name uulite-coord --network-secret \${UU_SECRET} --hostname uulite-coord --no-tun true -l ${ET_PORT} --relay-network-whitelist none --relay-all-peer-rpc true --multi-thread true --console-log-level warn"
-else
-  ET_EXEC_ARGS="--network-name \${UU_ROOM} --network-secret \${UU_SECRET} --hostname uulite-relay --ipv4 ${VPN_PREFIX}.254 --no-tun true -l ${ET_PORT} --relay-network-whitelist \${UU_ROOM} --multi-thread true --console-log-level warn"
-fi
+# 5. Separate coordination network and empty payload forwarding allowlist.
+ET_EXEC_ARGS="--network-name coord-\${UU_ROOM} --network-secret \${UU_SECRET} --hostname uulite-coord --no-tun true -l ${ET_PORT} --relay-network-whitelist --relay-all-peer-rpc true --multi-thread true --console-log-level warn"
 cat >/etc/systemd/system/uulite-et.service <<EOF
 [Unit]
-Description=UU Lite EasyTier P2P/Relay Node
+Description=UU Lite EasyTier P2P Coordinator
 After=network-online.target
 Wants=network-online.target
 
@@ -131,7 +125,8 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now uulite-et uulite-relay
+systemctl enable uulite-et uulite-relay
+systemctl restart uulite-et uulite-relay
 
 # 7. 放行本机防火墙（ufw / firewalld）
 if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then

@@ -7,11 +7,13 @@ android {
     namespace = "com.uulite.remote"
     compileSdk = 34
 
+    buildFeatures { buildConfig = true }
+
     defaultConfig {
         applicationId = "com.uulite.remote"
         minSdk = 26
         targetSdk = 34
-        val appVer = (project.findProperty("appVersion") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "3.9.29"
+        val appVer = (project.findProperty("appVersion") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "3.9.30"
         val verParts = appVer.split('.').mapNotNull { it.toIntOrNull() }
         versionCode = if (verParts.size >= 3) verParts[0] * 10000 + verParts[1] * 100 + verParts[2] else 30927
         versionName = appVer

@@ -143,8 +143,9 @@ if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Micros
 }
 "{0,-28} {1,12:N0} bytes  (Microsoft Signed OK)" -f 'MicrosoftEdgeWebview2Setup.exe', (Get-Item $wv2SetupDst).Length
 
-# Bundle EasyTier (--no-tun) networking sidecar; auto-download official release if dist\ lacks it.
-$etFiles = @('easytier-core.exe', 'easytier-cli.exe', 'Packet.dll', 'wintun.dll')
+# Keep upstream companion files. Always build the patched core separately so
+# a stock core from dist\ or the release archive cannot undo the Windows fix.
+$etFiles = @('easytier-cli.exe', 'Packet.dll', 'wintun.dll')
 $missingEt = $etFiles | Where-Object { -not (Test-Path (Join-Path $repo "dist\$_")) -and -not (Test-Path (Join-Path $dist $_)) }
 if ($missingEt.Count -gt 0) {
     Write-Host "==> Auto-downloading EasyTier $etVersion (x86_64) into staging..."
@@ -169,5 +170,8 @@ foreach ($etFile in $etFiles) {
     $h = (Get-FileHash $dst -Algorithm SHA256).Hash.Substring(0, 12)
     "{0,-28} {1,12:N0} bytes  (sha256:{2}...)" -f $etFile, (Get-Item $dst).Length, $h
 }
+
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'easytier\build-core.ps1') -Destination $dist
+if ($LASTEXITCODE -ne 0) { throw "Failed to build patched EasyTier" }
 
 "build-v3: OK (uulite.exe x64 + WebView2Loader.dll + WebView2Setup + EasyTier + uu-relay-server.exe)"

@@ -60,7 +60,7 @@ impl SessionTimerGuard {
 
 use crate::capture_agent;
 
-const MAX_FILE_TRANSFER_BYTES: u64 = 24 * 1024 * 1024;
+use uu_proto::MAX_FILE_TRANSFER_BYTES;
 const MAX_CONCURRENT_SUBSCRIBERS: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,7 +189,7 @@ impl ControllerLock {
 struct SubscriberEntry {
     session_id: u64,
     client_name: String,
-    video_tx: mpsc::Sender<Arc<VideoFrame>>,
+    video_tx: mpsc::Sender<(Arc<VideoFrame>, Instant)>,
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
     dgram_conn: Connection,
     cancel_tx: watch::Sender<bool>,
@@ -215,6 +215,7 @@ struct SharedPipeline {
     agent_cmd_tx: Option<mpsc::UnboundedSender<ControlMsg>>,
     local_force_idr: Arc<AtomicBool>,
     local_monitor: Arc<AtomicU32>,
+    game_activity: Arc<crate::game_budget::Activity>,
     local_stop: Arc<AtomicBool>,
     local_cap_thread: Option<std::thread::JoinHandle<()>>,
     local_clip_hash: Arc<AtomicU64>,
@@ -968,6 +969,7 @@ struct PipelineHandle {
     agent_cmd_tx: Option<mpsc::UnboundedSender<ControlMsg>>,
     local_force_idr: Arc<AtomicBool>,
     local_monitor: Arc<AtomicU32>,
+    game_activity: Arc<crate::game_budget::Activity>,
     local_clip_hash: Arc<AtomicU64>,
     local_clip_seq: Arc<AtomicU32>,
     local_clip_ms: Arc<AtomicU64>,
@@ -1015,6 +1017,7 @@ async fn start_or_reuse_shared_pipeline(
                 agent_cmd_tx: p.agent_cmd_tx.clone(),
                 local_force_idr: p.local_force_idr.clone(),
                 local_monitor: p.local_monitor.clone(),
+                game_activity: p.game_activity.clone(),
                 local_clip_hash: p.local_clip_hash.clone(),
                 local_clip_seq: p.local_clip_seq.clone(),
                 local_clip_ms: p.local_clip_ms.clone(),
@@ -1038,6 +1041,7 @@ async fn start_or_reuse_shared_pipeline(
 
     let local_force_idr = Arc::new(AtomicBool::new(false));
     let local_monitor = Arc::new(AtomicU32::new(u32::MAX));
+    let game_activity = crate::game_budget::Activity::new();
     let local_stop = Arc::new(AtomicBool::new(false));
     let local_clip_hash = Arc::new(AtomicU64::new(0));
     let local_clip_seq = Arc::new(AtomicU32::new(0));
@@ -1156,6 +1160,7 @@ async fn start_or_reuse_shared_pipeline(
             agent_cmd_tx: Some(ac_tx.clone()),
             local_force_idr: local_force_idr.clone(),
             local_monitor: local_monitor.clone(),
+            game_activity: game_activity.clone(),
             local_clip_hash: local_clip_hash.clone(),
             local_clip_seq: local_clip_seq.clone(),
             local_clip_ms: local_clip_ms.clone(),
@@ -1177,6 +1182,7 @@ async fn start_or_reuse_shared_pipeline(
             agent_cmd_tx: Some(ac_tx),
             local_force_idr,
             local_monitor,
+            game_activity,
             local_stop,
             local_cap_thread: None,
             local_clip_hash,
@@ -1288,7 +1294,7 @@ async fn start_or_reuse_shared_pipeline(
                                         }
                                         sub.need_idr.store(false, Ordering::Release);
                                     }
-                                    match sub.video_tx.try_send(pkt.clone()) {
+                                    match sub.video_tx.try_send((pkt.clone(), Instant::now())) {
                                         Ok(()) => {}
                                         Err(mpsc::error::TrySendError::Full(_)) => {
                                             sub.dropped_frames.fetch_add(1, Ordering::Relaxed);
@@ -1331,6 +1337,7 @@ async fn start_or_reuse_shared_pipeline(
     let (vf_tx, mut vf_rx) = mpsc::channel::<VideoFrame>(4);
     let force_idr_bg = local_force_idr.clone();
     let local_mon_bg = local_monitor.clone();
+    let game_bg = game_activity.clone();
     let stop_bg = local_stop.clone();
     let hub_mon = hub.clone();
     let bitrate_bps = init_kbps.saturating_mul(1000);
@@ -1354,9 +1361,8 @@ async fn start_or_reuse_shared_pipeline(
         if init_tx.send(Ok((w, h, ef, codec, backend))).is_err() {
             return;
         }
-        let interval = Duration::from_micros(1_000_000 / ef.max(1) as u64);
+        let mut governor = crate::game_budget::Governor::new(game_bg);
         let mut seq: u64 = 0;
-        let mut next_deadline = Instant::now();
         while !stop_bg.load(Ordering::Relaxed) {
             let req_mon = local_mon_bg.swap(u32::MAX, Ordering::AcqRel);
             if req_mon != u32::MAX {
@@ -1414,23 +1420,7 @@ async fn start_or_reuse_shared_pipeline(
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
-            next_deadline += interval;
-            let now = Instant::now();
-            if now > next_deadline + interval {
-                next_deadline = if now >= t0 + interval { now } else { t0 + interval };
-            }
-            while Instant::now() + Duration::from_millis(2) < next_deadline {
-                if stop_bg.load(Ordering::Relaxed) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            while Instant::now() < next_deadline {
-                if stop_bg.load(Ordering::Relaxed) {
-                    break;
-                }
-                std::thread::yield_now();
-            }
+            governor.pace(t0, ef);
         }
     });
     let (init_w, init_h, eff_fps, codec, backend) = match init_rx.await {
@@ -1464,6 +1454,7 @@ async fn start_or_reuse_shared_pipeline(
         agent_cmd_tx: None,
         local_force_idr: local_force_idr.clone(),
         local_monitor: local_monitor.clone(),
+        game_activity: game_activity.clone(),
         local_clip_hash: local_clip_hash.clone(),
         local_clip_seq: local_clip_seq.clone(),
         local_clip_ms: local_clip_ms.clone(),
@@ -1484,6 +1475,7 @@ async fn start_or_reuse_shared_pipeline(
         agent_cmd_tx: None,
         local_force_idr,
         local_monitor,
+        game_activity,
         local_stop,
         local_cap_thread: Some(cap_thread),
         local_clip_hash: local_clip_hash.clone(),
@@ -1573,7 +1565,7 @@ async fn start_or_reuse_shared_pipeline(
                             }
                             sub.need_idr.store(false, Ordering::Release);
                         }
-                        match sub.video_tx.try_send(pkt.clone()) {
+                        match sub.video_tx.try_send((pkt.clone(), Instant::now())) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 sub.dropped_frames.fetch_add(1, Ordering::Relaxed);
@@ -1912,7 +1904,7 @@ async fn handle_connection(
     // register this subscriber in `hub.state` before cancelling any stale session from the same PC
     // (prevents races where cancelling an old session temporarily empties `subscribers`).
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
-    let (sub_video_tx, mut sub_video_rx) = mpsc::channel::<Arc<VideoFrame>>(6);
+    let (sub_video_tx, mut sub_video_rx) = mpsc::channel::<(Arc<VideoFrame>, Instant)>(6);
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMsg>();
     let sub_ready = Arc::new(AtomicBool::new(false));
     let sub_need_idr = Arc::new(AtomicBool::new(true));
@@ -2184,7 +2176,9 @@ async fn handle_connection(
         let mut qsv_severe_streak: u8 = 0;
         let mut watcher_local_ceil: u32 = 0;
         let mut watcher_clean_ticks: u32 = 0;
+        let mut watcher_pressure_ticks = 0u8;
         let mut loss_pct_ema: f32 = 0.0;
+        let mut weak_link = uu_net::video_rate::WeakLink::default();
         let mut fec_loss_pct: u32 = 0;
         let mut fec_loss_streak: u8 = 0;
         let mut fec_clean_ticks: u32 = 0;
@@ -2197,13 +2191,16 @@ async fn handle_connection(
         let mut log_frames: u64 = 0;
         let mut log_q_ms_sum: u64 = 0;
         let mut log_q_ms_max: u64 = 0;
+        let mut queue_max_ms = 0u64;
+        let mut ack_max_ms = 0u64;
+        let mut send_max_ms = 0u64;
         let mut first_seq_seen = false;
         let mut reliable_barrier_seq: u64 = 0;
         let mut last_reliable_seq: u64 = 0;
         let mut in_flight_wait_ms: u64 = 0;
         let mut in_flight = InFlightSeqWindow::default();
         loop {
-            let pkt = tokio::select! {
+            let (pkt, queued_at) = tokio::select! {
                 _ = vid_send_cancel.changed() => {
                     if *vid_send_cancel.borrow() { break; }
                     continue;
@@ -2213,6 +2210,7 @@ async fn handle_connection(
                     None => break,
                 }
             };
+            queue_max_ms = queue_max_ms.max(queued_at.elapsed().as_millis() as u64);
             // CRITICAL for mid-stream watchers: initialize local ACK baseline from the first
             // frame seq received so joining at seq=5000 starts clean.
             if !first_seq_seen {
@@ -2279,6 +2277,7 @@ async fn handle_connection(
                         }
                     }
                 }
+                ack_max_ms = ack_max_ms.max(wait_t0.elapsed().as_millis() as u64);
                 in_flight_wait_ms =
                     in_flight_wait_ms.saturating_add(wait_t0.elapsed().as_millis() as u64);
             }
@@ -2387,6 +2386,7 @@ async fn handle_connection(
                 // before standing bufferbloat adds 100ms+ of mouse-to-photon lag.
                 let backpressure_congested = in_flight_wait_ms >= 80 && abr_frames >= 3;
                 let backpressure_busy = in_flight_wait_ms >= 20;
+                weak_link.observe(min_rtt_ms, loss_pct, lost_delta, backpressure_congested);
                 let raw_queue = rtt_infl >= queue_thresh && abr_frames >= 2;
                 if raw_queue {
                     queue_streak = queue_streak.saturating_add(1);
@@ -2403,24 +2403,32 @@ async fn handle_connection(
                     // lower the shared ceiling on ACTUAL queue drops or congested packet loss — NEVER on
                     // flat-RTT random ISP drops or minor wireless RTT jitter!
                     let raw_cap = vid_cap_kbps.load(Ordering::Relaxed).clamp(800, 60_000);
-                    if drops_delta >= 1 || congestion_loss {
+                    // A transient stall on one observer should not throttle the controller.
+                    // Give it one ABR interval to recover, unless it already lost a full queue.
+                    watcher_pressure_ticks = if drops_delta > 0 || congestion_loss {
+                        watcher_pressure_ticks.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    let floor = raw_cap.min(2_400);
+                    if watcher_pressure_ticks >= 2 || drops_delta >= 6 {
                         watcher_clean_ticks = 0;
                         let cur_base = if watcher_local_ceil > 0 {
                             watcher_local_ceil
                         } else {
                             raw_cap
                         };
-                        let stepped = (cur_base * 82 / 100).max(2_400);
+                        let stepped = (cur_base * 82 / 100).max(floor);
                         let est = if drops_delta >= 1 && tx_kbps >= 1_200 {
-                            (tx_kbps * 90 / 100).clamp(2_400, raw_cap).min(stepped)
+                            (tx_kbps * 90 / 100).clamp(floor, raw_cap).min(stepped)
                         } else if tx_kbps >= (cur_base * 65 / 100) {
-                            (tx_kbps * 90 / 100).clamp(2_400, raw_cap)
+                            (tx_kbps * 90 / 100).clamp(floor, raw_cap)
                         } else {
                             stepped
                         };
-                        watcher_local_ceil = est.clamp(2_400, raw_cap);
+                        watcher_local_ceil = est.clamp(floor, raw_cap);
                         vid_abr_ceil.store(watcher_local_ceil, Ordering::Relaxed);
-                    } else if watcher_local_ceil > 0
+                    } else if watcher_pressure_ticks == 0 && watcher_local_ceil > 0
                         && rtt_infl <= 14
                         && lost_delta == 0
                         && abr_frames >= 2
@@ -2441,6 +2449,7 @@ async fn handle_connection(
                         watcher_clean_ticks = 0;
                     }
                 } else if vid_abr_tx.is_some() {
+                    watcher_pressure_ticks = 0;
                     if watcher_local_ceil != 0 {
                         watcher_local_ceil = 0;
                         vid_abr_ceil.store(0, Ordering::Relaxed);
@@ -2643,6 +2652,18 @@ async fn handle_connection(
                             ceil_probe_ticks = 0;
                         }
                     }
+                    if !vid_hold_qsv_bitrate {
+                        let parity_pct = if fec_loss_pct >= 4 {
+                            uu_proto::fec::fec_parity_shards(12, fec_loss_pct, false) as u64 * 100 / 12
+                        } else {
+                            0
+                        };
+                        if let Some(budget) = weak_link.ceiling(qstats.path.cwnd, cur_rtt_ms, parity_pct) {
+                            next_kbps = next_kbps.min(budget).min(cap_kbps);
+                            abr_clean_ticks = 0;
+                            ceil_probe_ticks = 0;
+                        }
+                    }
                     if next_kbps != live_kbps {
                         live_kbps = next_kbps;
                         if let Some(ref tx) = vid_abr_tx {
@@ -2675,7 +2696,7 @@ async fn handle_connection(
                 if log_win.elapsed() >= Duration::from_secs(5) {
                     let avg_q = log_q_ms_sum / log_frames.max(1);
                     info!(
-                        "host video stats (sid={}): sent={} fec_sent={} fec_loss={}% win={} live_kbps={} ipc_q_avg={}ms ipc_q_max={}ms rtt={}ms base={}ms cwnd={}KB lost_total={}",
+                        "host video stats (sid={}): sent={} fec_sent={} fec_loss={}% win={} live_kbps={} ipc_q_avg={}ms ipc_q_max={}ms subscriber_q_max={queue_max_ms}ms ack_wait_max={ack_max_ms}ms write_max={send_max_ms}ms rtt={}ms base={}ms cwnd={}KB lost_total={}",
                         vid_sid,
                         log_frames,
                         log_fec_frames,
@@ -2693,6 +2714,9 @@ async fn handle_connection(
                     log_fec_frames = 0;
                     log_q_ms_sum = 0;
                     log_q_ms_max = 0;
+                    queue_max_ms = 0;
+                    ack_max_ms = 0;
+                    send_max_ms = 0;
                     log_win = Instant::now();
                 }
                 abr_frames = 0;
@@ -2700,18 +2724,19 @@ async fn handle_connection(
                 abr_win_ts = Instant::now();
             }
 
+            let write_start = Instant::now();
+            let frame_us = 1_000_000 / u64::from(cur_fps.max(15));
             let (pacing_bps, max_spread) = if min_rtt_ms < 12 {
                 (0u64, Duration::ZERO)
             } else {
-                let frame_ms = (1000 / cur_fps.max(15)) as u64;
-                let spread_ms = if pkt.keyframe {
-                    (frame_ms * 90 / 100).clamp(6, 16)
+                let spread_us = if pkt.keyframe {
+                    (frame_us * 90 / 100).min(16_000)
                 } else {
-                    (frame_ms * 35 / 100).clamp(2, 6)
+                    (frame_us * 35 / 100).min(6_000)
                 };
                 (
                     (live_kbps as u64).saturating_mul(1_600).max(1_600_000),
-                    Duration::from_millis(spread_ms),
+                    Duration::from_micros(spread_us),
                 )
             };
 
@@ -2742,34 +2767,31 @@ async fn handle_connection(
                         uu_proto::fec::encode_fec_datagrams(&pkt, max_dg, fec_loss_pct)
                     {
                         let n = dgrams.len();
-                        let frame_ms = (1000 / cur_fps.max(15)) as u64;
-                        let batches: usize = if max_spread.is_zero() || n <= 4 {
+                        let batches = if max_spread.is_zero() || n <= 4 {
                             1
                         } else {
                             n.div_ceil(4).clamp(2, 6)
                         };
-                        let batch_sz = n.div_ceil(batches);
-                        let total_spread_ms = if pkt.keyframe {
-                            (frame_ms * 85 / 100).clamp(10, 22)
+                        let spread_us = if pkt.keyframe {
+                            (frame_us * 85 / 100).min(22_000)
                         } else {
-                            (frame_ms * 55 / 100).clamp(5, 14)
-                        };
-                        let step_us = if batches > 1 {
-                            ((total_spread_ms * 1000) / (batches - 1) as u64).max(1_000)
-                        } else {
-                            0
+                            (frame_us * 55 / 100).min(14_000)
                         };
                         let start = tokio::time::Instant::now();
                         let mut all_ok = true;
-                        for (b_idx, chunk) in dgrams.chunks(batch_sz).enumerate() {
-                            if b_idx > 0 && step_us > 0 {
-                                let target = start + Duration::from_micros(step_us * (b_idx as u64));
+                        let mut packets = dgrams.into_iter();
+                        for idx in 0..batches {
+                            if idx > 0 {
+                                let target = start + Duration::from_micros(
+                                    spread_us * idx as u64 / (batches - 1) as u64,
+                                );
                                 if target > tokio::time::Instant::now() {
                                     tokio::time::sleep_until(target).await;
                                 }
                             }
-                            for dg in chunk {
-                                if conn_vid.send_datagram(dg.clone().into()).is_err() {
+                            let count = (idx + 1) * n / batches - idx * n / batches;
+                            for dg in packets.by_ref().take(count) {
+                                if conn_vid.send_datagram(dg.into()).is_err() {
                                     all_ok = false;
                                     break;
                                 }
@@ -2799,6 +2821,7 @@ async fn handle_connection(
                 }
                 last_reliable_seq = pkt.seq;
             }
+            send_max_ms = send_max_ms.max(write_start.elapsed().as_millis() as u64);
             in_flight.on_sent(pkt.seq);
         }
     });
@@ -2814,6 +2837,7 @@ async fn handle_connection(
     {
         let conn_dg = conn.clone();
         let dg_agent_tx = pipe.agent_cmd_tx.clone();
+        let dg_game = pipe.game_activity.clone();
         let dg_local_idr = pipe.local_force_idr.clone();
         let dg_svc = cfg.service_mode;
         let dg_ctrl = session_is_controller.clone();
@@ -2835,6 +2859,14 @@ async fn handle_connection(
                         let Ok(bytes) = res else { break; };
                         // Negotiate RS-FEC video datagram, CF_HDROP clipboard files, & out-of-band bulk
                         // uni-stream capabilities without breaking wire compatibility with older clients.
+                        if bytes.as_ref() == crate::transfer::DROP_CAP {
+                            let _ = conn_dg.send_datagram(crate::transfer::DROP_CAP.to_vec().into());
+                            continue;
+                        }
+                        if bytes.as_ref() == crate::transfer::CAP {
+                            let _ = conn_dg.send_datagram(crate::transfer::CAP.to_vec().into());
+                            continue;
+                        }
                         if bytes.as_ref() == uu_proto::fec::CAP_PROBE_V3 {
                             let first_v3 = !dg_clip_files.swap(true, Ordering::AcqRel);
                             dg_fec.store(true, Ordering::Release);
@@ -2920,6 +2952,7 @@ async fn handle_connection(
                                 if let Some(ref tx) = dg_agent_tx {
                                     let _ = tx.send(ControlMsg::MouseMove { x, y });
                                 } else if !dg_svc {
+                                    dg_game.mark();
                                     let _ = input::inject_mouse_move(x, y);
                                 }
                             } else if bytes[1] == b'D' {
@@ -2934,6 +2967,7 @@ async fn handle_connection(
                                 if let Some(ref tx) = dg_agent_tx {
                                     let _ = tx.send(ControlMsg::MouseMove { x, y });
                                 } else if !dg_svc {
+                                    dg_game.mark();
                                     let _ = input::inject_mouse_move(x, y);
                                 }
                             } else if bytes[1] == b'R' {
@@ -2942,12 +2976,71 @@ async fn handle_connection(
                                 if let Some(ref tx) = dg_agent_tx {
                                     let _ = tx.send(ControlMsg::MouseRelative { dx, dy });
                                 } else if !dg_svc {
+                                    dg_game.mark();
                                     let _ = input::inject_mouse_relative(dx, dy);
                                 }
                             }
                         }
                     }
                 }
+            }
+        });
+    }
+
+    // One additional bi-stream at a time, only after the session was admitted.
+    // Its stream ID binds request, payload, resume negotiation and acknowledgement.
+    {
+        let files = conn.clone();
+        let controller = session_is_controller.clone();
+        let root = cfg.shared_dir.clone();
+        let mut cancelled = cancel_tx.subscribe();
+        let agent = pipe.agent_cmd_tx.clone();
+        let svc = cfg.service_mode;
+        tokio::spawn(async move {
+            let run = async {
+                while let Ok((tx, rx)) = files.accept_bi().await {
+                    static NEXT_DROP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                    let id = NEXT_DROP.fetch_add(1, Ordering::Relaxed);
+                    let mut local = None;
+                    let prepare = |point| {
+                        if let Some(ref tx) = agent {
+                            let _ = tx.send(ControlMsg::PrepareDrop { id, point });
+                        } else if !svc {
+                            local = crate::drop_target::Target::capture(point, None);
+                        }
+                    };
+                    match crate::transfer::serve(tx, rx, &root, &controller, &files, prepare).await {
+                        Ok(Some((saved, true))) if controller.load(Ordering::Acquire) => {
+                            if let Some(ref tx) = agent {
+                                let _ = tx.send(ControlMsg::FinishDrop { id, path: saved.to_string_lossy().into_owned() });
+                            } else if let Some(target) = local {
+                                tokio::task::spawn_blocking(move || target.deliver(&saved));
+                            }
+                        }
+                        Ok(Some((saved, false))) => {
+                            // Avoid duplicating multi-GB files onto the interactive desktop.
+                            if tokio::fs::metadata(&saved).await.is_ok_and(|m| m.len() <= MAX_FILE_TRANSFER_BYTES) {
+                                if let Some(ref tx) = agent {
+                                    let _ = tx.send(ControlMsg::FilePush {
+                                        name: format!("__LOCAL_COPY__:{}", saved.display()),
+                                        data: Vec::new(),
+                                    });
+                                } else if !svc {
+                                    tokio::task::spawn_blocking(move || {
+                                        let _ = clipboard::copy_file_to_user_desktop(&saved);
+                                    });
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => warn!("direct file transfer ended: {e}"),
+                    }
+                }
+            };
+            tokio::select! {
+                _ = cancelled.changed() => {}
+                _ = files.closed() => {}
+                _ = run => {}
             }
         });
     }
@@ -2998,6 +3091,32 @@ async fn handle_connection(
                                         name,
                                         data,
                                     );
+                                }
+                                ControlMsg::ClipboardText { text } if can_control => {
+                                    if let Some(ref tx) = agent_tx {
+                                        let _ = tx.send(ControlMsg::ClipboardText { text });
+                                    } else if !bulk_svc {
+                                        tokio::task::spawn_blocking(move || {
+                                            if clipboard::write_text(&text).is_ok() {
+                                                rseq.store(clipboard::sequence(), Ordering::Release);
+                                                rms.store(now_us() / 1000, Ordering::Release);
+                                            }
+                                        });
+                                    }
+                                }
+                                ControlMsg::PasteImage { jpeg } if can_control => {
+                                    if let Some(ref tx) = agent_tx {
+                                        let _ = tx.send(ControlMsg::PasteImage { jpeg });
+                                    } else if !bulk_svc {
+                                        let focus = crate::drop_target::foreground();
+                                        tokio::task::spawn_blocking(move || {
+                                            if ctrl_flag.load(Ordering::Acquire) &&
+                                                crate::drop_target::paste_image(&jpeg, focus) {
+                                                rseq.store(clipboard::sequence(), Ordering::Release);
+                                                rms.store(now_us() / 1000, Ordering::Release);
+                                            }
+                                        });
+                                    }
                                 }
                                 ControlMsg::ClipboardImage { jpeg } if can_control => {
                                     if let Some(ref tx) = agent_tx {
@@ -3099,7 +3218,7 @@ async fn handle_connection(
                     }
                     ControlMsg::RequestKeyframe => {
                         let mut st = hub.state.lock().await;
-                        if can_control || st.last_idr_req.elapsed() >= Duration::from_millis(600) {
+                        if st.last_idr_req.elapsed() >= Duration::from_millis(250) {
                             st.last_idr_req = Instant::now();
                             pipe.request_keyframe();
                         }
@@ -3281,6 +3400,7 @@ async fn handle_connection(
                     | ControlMsg::GamepadInput(_)
                         if can_control =>
                     {
+                        if pipe.agent_cmd_tx.is_none() { pipe.game_activity.input(&msg); }
                         if let ControlMsg::MouseButton { button, down } = msg {
                             if button < 8 {
                                 let bit = 1u8 << button;
@@ -3529,14 +3649,16 @@ async fn try_start_session1_agent(
     None
 }
 
-fn resolve_within_shared(root: &Path, rel: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_within_shared(root: &Path, rel: &str) -> Option<PathBuf> {
     let canon_root = std::fs::canonicalize(root).ok()?;
     let target = if rel.trim().is_empty() {
         canon_root.clone()
     } else {
         std::fs::canonicalize(canon_root.join(rel)).ok()?
     };
-    if target.starts_with(&canon_root) {
+    if target.starts_with(&canon_root)
+        && !target.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with(crate::transfer::RESERVED))
+    {
         Some(target)
     } else {
         None
@@ -3555,6 +3677,9 @@ fn handle_file_list(root: &Path, rel: &str) -> ControlMsg {
         for ent in rd.flatten() {
             let meta = ent.metadata().ok();
             let name = ent.file_name().to_string_lossy().into_owned();
+            if name.to_ascii_lowercase().starts_with(crate::transfer::RESERVED) {
+                continue;
+            }
             let rel_path = if rel.is_empty() {
                 name.clone()
             } else {
@@ -3614,7 +3739,7 @@ fn handle_file_pull(root: &Path, rel: &str) -> ControlMsg {
             };
         }
     }
-    match std::fs::read(&path) {
+    match crate::transfer::read_legacy(&path) {
         Ok(data) => ControlMsg::FileData {
             name,
             data,
@@ -3628,7 +3753,7 @@ fn handle_file_pull(root: &Path, rel: &str) -> ControlMsg {
     }
 }
 
-fn is_windows_reserved_name(name: &str) -> bool {
+pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim();
     let upper = stem.to_ascii_uppercase();
     matches!(
@@ -3723,11 +3848,7 @@ fn handle_file_push_with_path(
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if clean.is_empty()
-        || clean == "."
-        || clean == ".."
-        || clean.contains(['/', '\\', ':', '\0'])
-        || is_windows_reserved_name(&clean)
+    if !crate::transfer::valid_name(&clean)
     {
         return (
             ControlMsg::FilePushAck {
@@ -3737,20 +3858,8 @@ fn handle_file_push_with_path(
             None,
         );
     }
-    let dst = root.join(&clean);
-    if let Ok(meta) = std::fs::symlink_metadata(&dst) {
-        if meta.file_type().is_symlink() {
-            return (
-                ControlMsg::FilePushAck {
-                    ok: false,
-                    error: Some("refusing to overwrite symlink".into()),
-                },
-                None,
-            );
-        }
-    }
-    match std::fs::write(&dst, data) {
-        Ok(()) => (
+    match crate::transfer::save_legacy(root, &clean, data) {
+        Ok(dst) => (
             ControlMsg::FilePushAck {
                 ok: true,
                 error: None,
@@ -3799,6 +3908,10 @@ mod tests {
             }
             _ => panic!("unexpected variant"),
         }
+        let (ack, saved) = handle_file_push_with_path(&tmp, "safe.txt", b"second");
+        assert!(matches!(ack, ControlMsg::FilePushAck { ok: true, .. }));
+        assert_eq!(saved.as_deref(), Some(tmp.join("safe (1).txt").as_path()));
+        assert_eq!(std::fs::read(saved.unwrap()).unwrap(), b"second");
         match handle_file_pull(&tmp, "safe.txt") {
             ControlMsg::FileData { name, data, error } => {
                 assert!(error.is_none());

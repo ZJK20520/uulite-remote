@@ -4,7 +4,7 @@
 ;   2. 私有预配版（deploy\params.iss 存在且未传 /DUU_PUBLIC=1）：输出 UULite-v3-Setup-Private.exe，供个人自用双击即连。
 
 #ifndef UU_VER
-  #define UU_VER "3.9.29"
+  #define UU_VER "3.9.30"
 #endif
 
 #ifdef UU_PUBLIC
@@ -91,6 +91,10 @@ Source: "{#Src}\uulite.exe";                     DestDir: "{app}"; Flags: ignore
 Source: "{#Src}\WebView2Loader.dll";             DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Src}\easytier-core.exe";              DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Src}\easytier-cli.exe";               DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Src}\EasyTier-LICENSE.txt";          DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "THIRD_PARTY_NOTICES.md";               DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "tools\easytier\nat3-windows.patch";    DestDir: "{app}\licenses\easytier"; Flags: ignoreversion
+Source: "tools\easytier\build-core.ps1";        DestDir: "{app}\licenses\easytier"; Flags: ignoreversion
 Source: "{#Src}\Packet.dll";                     DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Src}\wintun.dll";                     DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Src}\MicrosoftEdgeWebview2Setup.exe"; Flags: dontcopy

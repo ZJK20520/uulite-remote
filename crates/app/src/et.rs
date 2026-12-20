@@ -9,6 +9,21 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use uu_proto::{overlay_quic_port, Peer};
 
+// Prefer a one-hop route, even if a multi-hop route claims a lower latency.
+// TCP punching is a second direct transport for peers where UDP fails.
+const DIRECT_ONLY_ARGS: &[&str] = &[
+    "--p2p-only", "true",
+    "--need-p2p", "true",
+    "--lazy-p2p", "false",
+    // Let Windows route sockets instead of pinning a stale APIPA/virtual NIC.
+    "--bind-device", "false",
+    "--latency-first", "false",
+    "--default-protocol", "udp",
+    "--disable-udp-hole-punching", "false",
+    "--disable-tcp-hole-punching", "false",
+    "--relay-network-whitelist",
+];
+
 #[derive(Clone, PartialEq, Eq)]
 struct LaunchParams {
     ipv4: String,
@@ -16,7 +31,6 @@ struct LaunchParams {
     network: String,
     secret: String,
     et_server: String,
-    p2p_only: bool,
 }
 
 /// Manages the bundled `easytier-core.exe` (`--no-tun --use-smoltcp`) sidecar
@@ -86,7 +100,6 @@ impl EtManager {
         network: &str,
         secret: &str,
         et_server: &str,
-        allow_relay: bool,
         peers: &[Peer],
     ) -> Result<()> {
         if ipv4.is_empty() || network.is_empty() {
@@ -101,7 +114,6 @@ impl EtManager {
             network: network.to_string(),
             secret: secret.to_string(),
             et_server: et_server.to_string(),
-            p2p_only: !allow_relay,
         };
         let need_apply_only = {
             let mut st = self.state.lock().unwrap();
@@ -135,6 +147,7 @@ impl EtManager {
             return Ok(());
         };
         st.forwarded.clear();
+        st.tunnels.clear();
 
         let mut args = vec![
             "--no-tun".to_string(),
@@ -143,17 +156,8 @@ impl EtManager {
             "true".to_string(),
             "--multi-thread-count".to_string(),
             "4".to_string(),
-            "--latency-first".to_string(),
-            "true".to_string(),
             "--compression".to_string(),
             "none".to_string(),
-            // Strongly prefer UDP P2P tunnels so our inner QUIC stream NEVER suffers
-            // QUIC-over-TCP head-of-line blocking (59ms -> 800ms spikes & ABR collapse).
-            // TCP listeners remain advertised for direct/coordinator fallback only.
-            "--default-protocol".to_string(),
-            "udp".to_string(),
-            "--disable-tcp-hole-punching".to_string(),
-            "true".to_string(),
             "-l".to_string(),
             "udp://0.0.0.0:11010".to_string(),
             "-l".to_string(),
@@ -173,12 +177,7 @@ impl EtManager {
             "--rpc-portal".to_string(),
             format!("127.0.0.1:{}", self.rpc_port),
         ];
-        if p.p2p_only {
-            args.push("--p2p-only".to_string());
-            args.push("true".to_string());
-            args.push("--need-p2p".to_string());
-            args.push("true".to_string());
-        }
+        args.extend(DIRECT_ONLY_ARGS.iter().map(|arg| arg.to_string()));
         if !p.et_server.is_empty() {
             args.push("--peers".to_string());
             args.push(p.et_server.clone());
@@ -207,10 +206,9 @@ impl EtManager {
         }
         let child = cmd.spawn()?;
         info!(
-            "easytier-core started (pid={}) ipv4={} p2p_only={} peers_forwarded={}",
+            "easytier-core started (pid={}) ipv4={} direct_only=true peers_forwarded={}",
             child.id(),
             p.ipv4,
-            p.p2p_only,
             st.forwarded.len()
         );
         st.child = Some(child);
@@ -388,9 +386,12 @@ fn parse_peer_direct_ipv6(json_str: &str, overlay_port: u16, quic_port: u16) -> 
     let items: serde_json::Value = serde_json::from_str(json_str).ok()?;
     let arr = items.as_array()?;
     for entry in arr {
-        let addr_u32 = entry
+        let Some(addr_u32) = entry
             .pointer("/route/ipv4_addr/address/addr")
-            .and_then(|v| v.as_u64())?;
+            .and_then(|v| v.as_u64()) else {
+            // A coordination-only node can precede the requested peer without an IPv4 address.
+            continue;
+        };
         if (addr_u32 as u32 & 0xFF) != want_octet {
             continue;
         }
@@ -454,6 +455,27 @@ pub fn lookup_peer_direct_ipv6(overlay_port: u16, quic_port: u16) -> Option<std:
     }
     let text = String::from_utf8_lossy(&out.stdout);
     parse_peer_direct_ipv6(&text, overlay_port, quic_port)
+}
+
+/// A stalled RPC must not stall a session attempt. The child dies on timeout/cancellation.
+pub async fn probe_route(overlay_port: u16, quic_port: u16) -> (Option<std::net::SocketAddr>, Option<PeerTunnelInfo>) {
+    let Some(octet) = overlay_port.checked_sub(30000).filter(|v| (1..=254).contains(v)) else {
+        return (None, None);
+    };
+    let mut cmd = tokio::process::Command::new(sibling_exe("easytier-cli.exe"));
+    cmd.args(["-p", "127.0.0.1:15889", "-v", "peer"])
+        .stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(300), cmd.output()).await else {
+        return (None, None);
+    };
+    if !out.status.success() {
+        return (None, None);
+    }
+    let json = String::from_utf8_lossy(&out.stdout);
+    (parse_peer_direct_ipv6(&json, overlay_port, quic_port),
+     parse_peer_tunnels(&json).remove(&(octet as u8)))
 }
 
 /// Parses `easytier-cli -v peer` JSON output into a map of peer virtual-IP last octet (`1..=254`)
@@ -569,6 +591,7 @@ mod tests {
     #[test]
     fn test_parse_peer_direct_ipv6_from_easytier_json() {
         let sample = r#"[
+          { "route": { "hostname": "coordinator" } },
           {
             "route": { "ipv4_addr": { "address": { "addr": 177217029 } }, "hostname": "DEMO-PC" },
             "peer": {

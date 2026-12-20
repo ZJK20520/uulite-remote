@@ -6,6 +6,7 @@ pub mod codec;
 pub mod cursor;
 pub mod d3d11_present;
 pub mod display;
+pub mod file_save;
 pub mod gamepad;
 pub mod gpu_pipeline;
 pub mod input;

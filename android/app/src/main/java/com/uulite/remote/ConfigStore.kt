@@ -30,15 +30,10 @@ data class PeerItem(
 ) {
     fun displayName(): String = alias.ifBlank { name.ifBlank { id } }
 
-    fun primaryAndFallback(forceRelay: Boolean = false, allowPrivateLan: Boolean = true): Pair<String, String> {
+    fun primaryAndFallback(allowPrivateLan: Boolean = true): Pair<String, String> {
         val overlay = AndroidEtManager.overlayQuicAddr(virtualIp)
         val usableLan = if (lanAddr.isNotEmpty() && (allowPrivateLan || !isPrivateLanHost(lanAddr))) lanAddr else ""
-        val raw = if (forceRelay) {
-            // Cross-region Relay Safe Mode: skip flaky cross-province IPv6 UDP, keep reachable LAN & EasyTier TCP relay
-            listOf(usableLan, overlay, quicAddr)
-        } else {
-            listOf(usableLan, ipv6Addr, quicAddr, overlay)
-        }
+        val raw = listOf(usableLan, ipv6Addr, quicAddr, overlay)
         val candidates = raw
             .map { it.trim() }
             .filter { it.isNotEmpty() }
@@ -173,16 +168,6 @@ class ConfigStore(context: Context) {
         get() = sp.getBoolean("auto_hide_sidebar", false)
         set(v) = sp.edit().putBoolean("auto_hide_sidebar", v).apply()
 
-    /** Cross-region ISP UDP QoS safe mode: forces EasyTier TCP relay & skips cross-province IPv6 UDP. */
-    var forceRelayMode: Boolean
-        get() = sp.getBoolean("force_relay_mode", false)
-        set(v) = sp.edit().putBoolean("force_relay_mode", v).apply()
-
-    /** Server-advertised relay policy (`false` = pure P2P only, server disallows relay fallback). */
-    var serverAllowRelay: Boolean
-        get() = sp.getBoolean("server_allow_relay", true)
-        set(v) = sp.edit().putBoolean("server_allow_relay", v).apply()
-
     /** Cached EasyTier bootstrap params so tapping a cached peer on cold launch starts ET immediately. */
     var lastSelfVip: String
         get() = sp.getString("last_self_vip", "") ?: ""
@@ -207,16 +192,6 @@ class ConfigStore(context: Context) {
 
     fun isEn(): Boolean = language == "en"
     fun t(zh: String, en: String): String = if (language == "en") en else zh
-
-    fun isPeerForceRelay(peerId: String): Boolean {
-        if (peerId.isBlank()) return false
-        return sp.getBoolean("peer_force_relay_v3_$peerId", false)
-    }
-
-    fun setPeerForceRelay(peerId: String, enabled: Boolean) {
-        if (peerId.isBlank()) return
-        sp.edit().putBoolean("peer_force_relay_v3_$peerId", enabled).apply()
-    }
 
     /** "solid" (UU airy light), "wallpaper" (normal wallpaper), "liquid" (Liquid Glass) */
     var wallpaperStyle: String

@@ -168,7 +168,7 @@ pub fn dib_bytes_to_jpeg(dib: &[u8]) -> Option<Vec<u8>> {
     let raw_height = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
     let bpp = u16::from_le_bytes([dib[14], dib[15]]);
     let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
-    if width <= 0 || raw_height == 0 || width > 4096 || raw_height.abs() > 4096 {
+    if width <= 0 || raw_height == 0 || width > 4096 || raw_height.unsigned_abs() > 4096 {
         return None;
     }
     let w = width as usize;
@@ -315,7 +315,53 @@ pub fn write_image_jpeg(jpeg: &[u8]) -> Result<()> {
     if jpeg.len() > MAX_CLIP_BYTES {
         anyhow::bail!("clipboard image exceeds MAX_CLIP_BYTES");
     }
-    let dib = jpeg_to_dib_bytes(jpeg)?;
+    write_dib(&jpeg_to_dib_bytes(jpeg)?)
+}
+
+pub fn has_bitmap() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::{DataExchange::IsClipboardFormatAvailable, Ole::{CF_DIB, CF_HDROP}};
+        IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok()
+            && IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err()
+    }
+    #[cfg(not(windows))]
+    { false }
+}
+
+/// Decode locally with Windows codecs. Only the original file travels over QUIC.
+#[cfg(windows)]
+pub fn image_file_dib(path: &std::path::Path) -> Result<Vec<u8>> {
+    use windows::{core::HSTRING, Win32::{Foundation::GENERIC_READ, Graphics::Imaging::*, System::Com::*}};
+    struct Com;
+    impl Drop for Com {
+        fn drop(&mut self) { unsafe { CoUninitialize() } }
+    }
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let _com = Com;
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let decoder = factory.CreateDecoderFromFilename(&HSTRING::from(path.as_os_str()), None,
+            GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h)?;
+        anyhow::ensure!((1..=4096).contains(&w) && (1..=4096).contains(&h), "图片尺寸超限");
+        let bitmap = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGR, &frame)?;
+        let size = w * h * 4;
+        let mut dib = vec![0u8; 40 + size as usize];
+        dib[..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&w.to_le_bytes());
+        dib[8..12].copy_from_slice(&(-(h as i32)).to_le_bytes());
+        dib[12] = 1;
+        dib[14] = 32;
+        dib[20..24].copy_from_slice(&size.to_le_bytes());
+        bitmap.CopyPixels(std::ptr::null(), w * 4, &mut dib[40..])?;
+        Ok(dib)
+    }
+}
+
+pub fn write_dib(dib: &[u8]) -> Result<()> {
     #[cfg(windows)]
     unsafe {
         use std::time::Duration;
@@ -714,26 +760,8 @@ pub fn stage_clipboard_files(files: &[(String, Vec<u8>)]) -> Result<Vec<PathBuf>
         let Some(clean) = sanitize_file_name(raw_name) else {
             continue;
         };
-        let mut dst = batch_dir.join(&clean);
-        if dst.exists() {
-            let stem = Path::new(&clean)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&clean);
-            let ext = Path::new(&clean).extension().and_then(|s| s.to_str());
-            for i in 1..=99 {
-                let alt = match ext {
-                    Some(e) => format!("{stem} ({i}).{e}"),
-                    None => format!("{stem} ({i})"),
-                };
-                let cand = batch_dir.join(alt);
-                if !cand.exists() {
-                    dst = cand;
-                    break;
-                }
-            }
-        }
-        std::fs::write(&dst, data)?;
+        use std::io::Write;
+        let dst = crate::file_save::write_unique(&batch_dir, &clean, |out| out.write_all(data))?;
         total += data.len();
         staged.push(dst);
     }
@@ -743,54 +771,88 @@ pub fn stage_clipboard_files(files: &[(String, Vec<u8>)]) -> Result<Vec<PathBuf>
     Ok(staged)
 }
 
-fn pick_desktop_dest_path(raw_name: &str) -> Option<PathBuf> {
-    let clean = sanitize_file_name(raw_name)?;
-    let profile = std::env::var_os("USERPROFILE")?;
-    let desktop = PathBuf::from(profile).join("Desktop");
-    if !desktop.is_dir() {
-        return None;
+#[cfg(windows)]
+pub fn position_desktop_item(path: &std::path::Path, x: i32, y: i32) -> Result<()> {
+    use windows::{core::{HSTRING, Interface, VARIANT}, Win32::{
+        Foundation::POINT, Graphics::Gdi::ScreenToClient, System::Com::*, UI::Shell::*}};
+    struct Com;
+    impl Drop for Com {
+        fn drop(&mut self) { unsafe { CoUninitialize() } }
     }
-    let mut dst = desktop.join(&clean);
-    if dst.exists() {
-        let stem = Path::new(&clean)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&clean);
-        let ext = Path::new(&clean).extension().and_then(|s| s.to_str());
-        for i in 1..=99 {
-            let alt = match ext {
-                Some(e) => format!("{stem} ({i}).{e}"),
-                None => format!("{stem} ({i})"),
-            };
-            let cand = desktop.join(alt);
-            if !cand.exists() {
-                dst = cand;
-                break;
-            }
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let _com = Com;
+        let shell: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+        let empty = VARIANT::default();
+        let mut hwnd = 0;
+        let desktop = shell.FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)?;
+        let provider: IServiceProvider = desktop.cast()?;
+        let browser: IShellBrowser = provider.QueryService(&SID_STopLevelBrowser)?;
+        let active = browser.QueryActiveShellView()?;
+        let view: IFolderView = active.cast()?;
+        let mut pt = POINT { x, y };
+        ScreenToClient(active.GetWindow()?, &mut pt).ok()?;
+        let mut pidl = std::ptr::null_mut();
+        SHParseDisplayName(&HSTRING::from(path.as_os_str()), None, &mut pidl, 0, None)?;
+        let item = ILFindLastID(pidl) as *const _;
+        let res = view.SelectAndPositionItems(1, &item, Some(&pt), SVSI_POSITIONITEM.0 as u32);
+        CoTaskMemFree(Some(pidl.cast()));
+        res?;
+    }
+    Ok(())
+}
+
+fn user_desktop() -> Option<PathBuf> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
+        if let Ok(ptr) = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) {
+            let path = ptr.to_string().ok().map(PathBuf::from);
+            CoTaskMemFree(Some(ptr.0.cast()));
+            if path.as_ref().is_some_and(|p| p.is_dir()) { return path; }
         }
     }
-    Some(dst)
+    let desktop = PathBuf::from(std::env::var_os("USERPROFILE")?).join("Desktop");
+    desktop.is_dir().then_some(desktop)
 }
 
 /// Saves a drag-and-dropped file onto the interactive user's Desktop without overwriting existing files.
 pub fn save_file_to_user_desktop(raw_name: &str, data: &[u8]) -> Option<PathBuf> {
-    let dst = pick_desktop_dest_path(raw_name)?;
-    std::fs::write(&dst, data).ok()?;
-    Some(dst)
+    use std::io::Write;
+    let clean = sanitize_file_name(raw_name)?;
+    crate::file_save::write_unique(&user_desktop()?, &clean, |out| out.write_all(data)).ok()
 }
 
-/// Copies an already-saved file from disk (e.g. `ProgramData\UULite\Download\<name>`) onto the
-/// interactive user's Desktop without sending multi-MB payloads over the Session-1 input pipe.
+/// Copies an already-saved file onto the desktop without sending its bytes over the input pipe.
 pub fn copy_file_to_user_desktop(src: &Path) -> Option<PathBuf> {
-    let raw_name = src.file_name()?.to_str()?;
-    let dst = pick_desktop_dest_path(raw_name)?;
-    std::fs::copy(src, &dst).ok()?;
-    Some(dst)
+    let clean = sanitize_file_name(src.file_name()?.to_str()?)?;
+    let mut src = std::fs::File::open(src).ok()?;
+    crate::file_save::write_unique(&user_desktop()?, &clean,
+        |out| std::io::copy(&mut src, out).map(|_| ())).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn dropped_png_decodes_to_dib_without_touching_the_system_clipboard() {
+        // A 1x1 PNG with a grayscale alpha channel.
+        let data = [
+            137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,
+            8,4,0,0,0,181,28,12,2,0,0,0,11,73,68,65,84,120,218,99,100,248,
+            15,0,1,5,1,1,39,24,227,102,0,0,0,0,73,69,78,68,174,66,96,130
+        ];
+        let file = std::env::temp_dir().join(format!("截图-{}.png", std::process::id()));
+        std::fs::write(&file, &data).unwrap();
+        let decoded = image_file_dib(&file);
+        let _ = std::fs::remove_file(file);
+        let dib = decoded.unwrap();
+        assert_eq!(dib.len(), 44);
+        assert_eq!(&dib[8..12], &(-1i32).to_le_bytes());
+        assert!(dib_bytes_to_jpeg(&dib).is_some());
+    }
 
     #[test]
     fn test_dib_jpeg_clipboard_roundtrip() {

@@ -17,8 +17,6 @@ import java.util.concurrent.TimeUnit
  *
  * Supports:
  *  - Hot network switch restart (`restart()`) with fresh Android native DNS resolution
- *  - Cross-region TCP Relay Safe Mode (`forceRelay = true`: disables UDP hole-punching & listeners
- *    so cross-province ISP UDP QoS blackholes cannot freeze the session)
  *  - Dynamic peer UDP port-forwarding (`127.0.0.1:30000+N`) and live direct IPv6 peer extraction
  */
 object AndroidEtManager {
@@ -31,9 +29,7 @@ object AndroidEtManager {
         val secret: String,
         val rawEtServer: String,
         val resolvedEtServer: String,
-        val quicPort: Int,
-        val forceRelay: Boolean,
-        val allowRelay: Boolean
+        val quicPort: Int
     )
 
     private val lock = Any()
@@ -76,15 +72,7 @@ object AndroidEtManager {
         }
     }
 
-    fun isForceRelayActive(): Boolean = synchronized(lock) {
-        currentParams?.forceRelay == true
-    }
-
-    fun isPureP2pMode(): Boolean = synchronized(lock) {
-        currentParams?.allowRelay == false
-    }
-
-    private fun resolvePeerUris(rawServers: String, ipv4PreferredOnly: Boolean): List<String> {
+    private fun resolvePeerUris(rawServers: String): List<String> {
         val out = mutableListOf<String>()
         for (item in rawServers.split(',').map { it.trim() }.filter { it.isNotEmpty() }) {
             try {
@@ -105,7 +93,7 @@ object AndroidEtManager {
                 val v4 = addrs.firstOrNull { it is Inet4Address }?.hostAddress
                 val v6 = addrs.firstOrNull { it is Inet6Address }?.hostAddress
                 if (v4 != null) out.add("$scheme://$v4:$port")
-                if (v6 != null && (!ipv4PreferredOnly || v4 == null)) {
+                if (v6 != null) {
                     out.add("$scheme://[$v6]:$port")
                 }
                 if (v4 == null && v6 == null) out.add(item)
@@ -125,15 +113,12 @@ object AndroidEtManager {
         etServer: String,
         quicPort: Int,
         peerVips: List<String>,
-        forceRelay: Boolean = false,
-        allowRelay: Boolean = true,
         forceRestart: Boolean = false
     ): Boolean {
         if (selfVip.isBlank() || etNetwork.isBlank()) {
             statusText = ""
             return false
         }
-        val effForceRelay = allowRelay && forceRelay
         appCtx = context.applicationContext
         val nativeDir = context.applicationInfo.nativeLibraryDir
         val core = File(nativeDir, "libeasytier_core.so")
@@ -145,7 +130,7 @@ object AndroidEtManager {
         }
 
         // Always re-resolve DNS on fresh start or hot network switch!
-        val resolvedPeers = if (etServer.isNotBlank()) resolvePeerUris(etServer, effForceRelay) else emptyList()
+        val resolvedPeers = if (etServer.isNotBlank()) resolvePeerUris(etServer) else emptyList()
 
         val want = Params(
             selfVip = selfVip.trim(),
@@ -155,8 +140,6 @@ object AndroidEtManager {
             rawEtServer = etServer.trim(),
             resolvedEtServer = resolvedPeers.joinToString(","),
             quicPort = quicPort.coerceIn(1, 65535),
-            forceRelay = effForceRelay,
-            allowRelay = allowRelay
         )
 
         var needDynamicAdd = false
@@ -178,7 +161,7 @@ object AndroidEtManager {
                     "--use-smoltcp",
                     "--multi-thread", "true",
                     "--multi-thread-count", "4",
-                    "--latency-first", "true",
+                    "--latency-first", "false",
                     "--compression", "none",
                     // Disable birthday-attack symmetric NAT4 UDP flood probing on mobile 5G
                     // (avoids triggering cross-province ISP UDP QoS blackholes while keeping cone/IPv6 P2P).
@@ -189,38 +172,14 @@ object AndroidEtManager {
                     "--network-secret", want.secret,
                     "--rpc-portal", "127.0.0.1:$RPC_PORT"
                 )
-                if (!want.allowRelay) {
-                    // Server enforces pure P2P policy: never route video data through the relay server!
-                    // Prefer UDP P2P tunnels & disable TCP hole-punching so inner QUIC never suffers
-                    // QUIC-over-TCP head-of-line blocking (59ms -> 800ms spikes & bitrate collapse).
-                    args.add("--default-protocol"); args.add("udp")
-                    args.add("--disable-tcp-hole-punching"); args.add("true")
-                    args.add("-l"); args.add("udp://0.0.0.0:11010")
-                    args.add("-l"); args.add("udp://[::]:11010")
-                    args.add("-l"); args.add("tcp://0.0.0.0:11010")
-                    args.add("-l"); args.add("tcp://[::]:11010")
-                    args.add("--p2p-only"); args.add("true")
-                    args.add("--need-p2p"); args.add("true")
-                } else if (want.forceRelay) {
-                    // TRUE 100% TCP Relay Safe Mode (cross-region ISP UDP/IPv6 QoS immunity):
-                    // Also pass `--disable-ipv6 true` & `--default-protocol tcp` so EasyTier
-                    // CANNOT bypass relay to dial remote hosts' public IPv6 `udp6` listeners
-                    // even if the remote PC runs an older version with `--need-p2p true`!
-                    args.add("--no-listener")
-                    args.add("--disable-ipv6"); args.add("true")
-                    args.add("--default-protocol"); args.add("tcp")
-                    args.add("--disable-p2p"); args.add("true")
-                    args.add("--disable-udp-hole-punching"); args.add("true")
-                    args.add("--disable-tcp-hole-punching"); args.add("true")
-                } else {
-                    // Normal P2P mode: prefer UDP P2P over TCP P2P (while keeping relay fallback if server allows).
-                    args.add("--default-protocol"); args.add("udp")
-                    args.add("--disable-tcp-hole-punching"); args.add("true")
-                    args.add("-l"); args.add("udp://0.0.0.0:11010")
-                    args.add("-l"); args.add("udp://[::]:11010")
-                    args.add("-l"); args.add("tcp://0.0.0.0:11010")
-                    args.add("-l"); args.add("tcp://[::]:11010")
-                }
+                args.addAll(listOf(
+                    "--p2p-only", "true", "--need-p2p", "true",
+                    "--default-protocol", "udp",
+                    "--disable-tcp-hole-punching", "false",
+                    "--relay-network-whitelist",
+                    "-l", "udp://0.0.0.0:11010", "-l", "udp://[::]:11010",
+                    "-l", "tcp://0.0.0.0:11010", "-l", "tcp://[::]:11010"
+                ))
                 for (srv in resolvedPeers) {
                     args.add("--peers")
                     args.add(srv)
@@ -233,18 +192,14 @@ object AndroidEtManager {
                 }
 
                 try {
-                    DebugLog.log("ET", "launch allowRelay=${want.allowRelay} forceRelay=${want.forceRelay}")
+                    DebugLog.log("ET", "launch direct only")
                     val pb = ProcessBuilder(args)
                         .directory(context.filesDir)
                         .redirectErrorStream(true)
                     val started = pb.start()
                     proc = started
                     lastError = ""
-                    statusText = when {
-                        !want.allowRelay -> "纯 P2P 模式就绪"
-                        want.forceRelay -> "中继稳连就绪"
-                        else -> "EasyTier P2P 就绪"
-                    }
+                    statusText = "纯 P2P 模式就绪"
                     drainLogsAsync(started)
                 } catch (e: Throwable) {
                     lastError = "启动 EasyTier 失败: ${e.message}"
@@ -263,9 +218,8 @@ object AndroidEtManager {
 
     /**
      * Cleanly recycles EasyTier sockets & re-resolves DNS after a Wi-Fi <-> 5G hot network switch
-     * or when toggling Cross-Region Relay Safe Mode mid-session.
      */
-    fun restart(forceRelayOverride: Boolean? = null, allowRelayOverride: Boolean? = null): Boolean {
+    fun restart(): Boolean {
         val ctx: Context
         val prev: Params
         val vips: List<String>
@@ -283,8 +237,6 @@ object AndroidEtManager {
             etServer = prev.rawEtServer,
             quicPort = prev.quicPort,
             peerVips = vips,
-            forceRelay = forceRelayOverride ?: prev.forceRelay,
-            allowRelay = allowRelayOverride ?: prev.allowRelay,
             forceRestart = true
         )
     }
@@ -337,7 +289,7 @@ object AndroidEtManager {
 
     /**
      * Polls `easytier-cli` until the target virtual IP appears in the live EasyTier mesh peer table
-     * (meaning the relay/P2P control plane is up and UDP port-forwarding is ready to dial),
+     * (meaning the P2P control plane is up and UDP port-forwarding is ready to dial),
      * instead of relying on a blind fixed sleep that often times out on cold 5G starts.
      */
     fun waitUntilReady(peerVirtualIp: String, timeoutMs: Long = 2800L): Boolean {
@@ -386,7 +338,7 @@ object AndroidEtManager {
     fun lookupPeerDirectIpv6(virtualIp: String, quicPort: Int): String {
         val wantOctet = virtualIp.trim().split('.').getOrNull(3)?.toIntOrNull() ?: return ""
         val cli = synchronized(lock) {
-            if (!isRunning() || cliPath.isEmpty() || currentParams?.forceRelay == true) return ""
+            if (!isRunning() || cliPath.isEmpty()) return ""
             cliPath
         }
         return try {

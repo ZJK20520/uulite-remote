@@ -26,7 +26,7 @@ use uu_proto::{
     read_frame, write_frame, write_frame_bulk_paced, ControlMsg, DisplayInfo, EncoderBackend,
     FileEntry, HostTelemetry, VideoCodec, VideoFrame, CURSOR_APPSTARTING, CURSOR_ARROW,
     CURSOR_CROSS, CURSOR_HAND, CURSOR_HIDDEN, CURSOR_IBEAM, CURSOR_NO, CURSOR_SIZEALL,
-    CURSOR_SIZENESW, CURSOR_SIZENS, CURSOR_SIZENWSE, CURSOR_SIZEWE, CURSOR_WAIT, MAX_FRAME_BYTES,
+    CURSOR_SIZENESW, CURSOR_SIZENS, CURSOR_SIZENWSE, CURSOR_SIZEWE, CURSOR_WAIT,
 };
 use wry::{WebContext, WebView, WebViewBuilder};
 
@@ -35,6 +35,8 @@ const VIEWER_HUD_HTML: &str = include_str!("viewer_hud.html");
 const VIEWER_STATS_HTML: &str = include_str!("viewer_stats.html");
 const VIEWER_WATCH_HTML: &str = include_str!("viewer_watch.html");
 const CHROME_BAR_H: f64 = 36.0;
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+const FIRST_FRAME_TIMEOUT_TAG: &str = "[FIRST_FRAME_TIMEOUT]";
 const CHROME_VIEW_BANNER_H: f64 = 110.0;
 const CHROME_ALERT_H: f64 = 320.0;
 const CHROME_MENU_H: f64 = 566.0;
@@ -52,6 +54,7 @@ struct HudLayout {
     files_open: bool,
     view_only: bool,
     toast_open: bool,
+    connection_open: bool,
     alert_open: bool,
 }
 
@@ -61,6 +64,10 @@ impl HudLayout {
             CHROME_MENU_H
         } else if self.alert_open {
             CHROME_ALERT_H
+        } else if self.connection_open {
+            // Reconnecting / waiting for video needs an accessible cancel button even
+            // when the full-screen toolbar is normally collapsed to only eight pixels.
+            CHROME_VIEW_BANNER_H
         } else if self.fullscreen && self.fs_hidden {
             CHROME_FS_TRIGGER_H
         } else if self.toast_open {
@@ -117,8 +124,81 @@ struct HudStats {
     age_ms: u64,
     dec_ms: f32,
     pres_ms: f32,
+    gap_ms: [u32; 2],
+    local_drops: u32,
+    decode_wait_ms: u64,
     elapsed: u64,
     d3d: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SessionDiagSample {
+    elapsed_s: u64,
+    peer_capture_ms: Option<f32>,
+    peer_encode_ms: Option<f32>,
+    peer_capture_fps: Option<f32>,
+    peer_target_kbps: Option<u32>,
+    local_rtt_ms: Option<i64>,
+    local_jitter_ms: Option<f32>,
+    local_decode_ms: Option<f32>,
+    local_render_ms: Option<f32>,
+    local_fps: u32,
+    local_drops: u32,
+}
+
+fn session_diag_sample(st: HudStats, tel: Option<&HostTelemetry>) -> SessionDiagSample {
+    let metric = |v: f32| (v.is_finite() && v >= 0.0).then_some(v);
+    SessionDiagSample {
+        elapsed_s: st.elapsed,
+        peer_capture_ms: tel.and_then(|t| metric(t.acq_ms + t.copy_ms + t.map_ms)),
+        peer_encode_ms: tel.and_then(|t| metric(t.enc_ms)),
+        peer_capture_fps: tel.and_then(|t| metric(t.capture_fps)),
+        peer_target_kbps: tel.and_then(|t| (t.target_kbps > 0).then_some(t.target_kbps)),
+        local_rtt_ms: (st.rtt >= 0).then_some(st.rtt),
+        local_jitter_ms: (st.rtt >= 0).then(|| metric(st.jitter)).flatten(),
+        local_decode_ms: (st.fps > 0).then(|| metric(st.dec_ms)).flatten(),
+        local_render_ms: (st.fps > 0).then(|| metric(st.pres_ms)).flatten(),
+        local_fps: st.fps,
+        local_drops: st.local_drops,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn session_diagnostics_uses_only_finite_current_samples() {
+    let local = HudStats {
+        w: 0, h: 0, fps: 0, kbps: 0, rtt: -1, jitter: 0.0,
+        age_ms: 0, dec_ms: 0.0, pres_ms: 0.0, gap_ms: [0; 2],
+        local_drops: 0, decode_wait_ms: 0, elapsed: 9, d3d: false,
+    };
+    let missing = session_diag_sample(local, None);
+    assert_eq!(missing.peer_encode_ms, None);
+    assert_eq!(missing.local_rtt_ms, None);
+    let peer = HostTelemetry { enc_ms: f32::NAN, capture_fps: 52.0, ..Default::default() };
+    let sample = session_diag_sample(local, Some(&peer));
+    assert_eq!(sample.peer_encode_ms, None);
+    assert_eq!(sample.peer_capture_fps, Some(52.0));
+    let json = serde_json::to_value(sample).unwrap();
+    assert_eq!(json.as_object().unwrap().len(), 11);
+    assert!(!json.to_string().contains("address"));
+}
+
+fn save_session_diag(samples: &std::collections::VecDeque<SessionDiagSample>) -> anyhow::Result<()> {
+    use std::io::Write;
+    let base = std::env::var_os("LOCALAPPDATA")
+        .ok_or_else(|| anyhow::anyhow!("local app data unavailable"))?;
+    let dir = PathBuf::from(base).join("UULite").join("diagnostics");
+    std::fs::create_dir_all(&dir)?;
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
+    let path = dir.join(format!("session-{timestamp}-{}.json", std::process::id()));
+    let json = serde_json::to_vec_pretty(&serde_json::json!({
+        "version": crate::APP_VERSION,
+        "kind": "active_session_telemetry",
+        "samples": samples
+    }))?;
+    let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(path)?;
+    file.write_all(&json)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -169,8 +249,7 @@ struct WatchIpcMsg {
 
 #[derive(Debug)]
 enum ViewerEvent {
-    Status(String),
-    HostName(String),
+    AwaitingFrame { epoch: u64, host: String },
     LinkMode(String),
     CodecInfo(VideoCodec, EncoderBackend),
     Geometry(u32, u32),
@@ -192,7 +271,7 @@ enum ViewerEvent {
     Clipboard(String),
     ClipboardImage(Vec<u8>),
     ClipboardFiles(Vec<(String, Vec<u8>)>),
-    DroppedFiles(Vec<PathBuf>),
+    DroppedFiles(Vec<PathBuf>, Option<(f64, f64)>),
     FrameReady,
 }
 
@@ -205,6 +284,7 @@ enum FrameFormat {
 
 /// Zero-copy-under-lock pixel container swapped in O(1) between decoder & UI threads.
 struct FrameSlot {
+    epoch: u64,
     fmt: FrameFormat,
     data: Vec<u8>,
 }
@@ -212,6 +292,7 @@ struct FrameSlot {
 impl FrameSlot {
     fn new() -> Self {
         Self {
+            epoch: 0,
             fmt: FrameFormat::Empty,
             data: Vec::new(),
         }
@@ -614,6 +695,29 @@ impl RemoteCursorOverlay {
     }
 }
 
+fn drop_job(path: PathBuf, at: Option<(f64, f64)>, capable: bool,
+    sw: u32, sh: u32, ww: u32, wh: u32, inset: u32, stretch: bool) -> Job {
+    if let Some((x, y)) = at.filter(|_| capable && sw > 0 && sh > 0 && wh > inset && ww > 0) {
+        let (vx, vy, w, h) = if stretch { (0, 0, ww as i32, (wh - inset) as i32) }
+            else { fit_viewport(sw, sh, ww, wh - inset) };
+        if (vx as f64..(vx + w) as f64).contains(&x)
+            && (vy as f64..(vy + h) as f64).contains(&(y - inset as f64)) {
+            let (nx, ny) = map_window_pos_to_norm(x, y, sw, sh, ww, wh, inset, stretch);
+            return Job::Drop(path, [nx, ny]);
+        }
+    }
+    Job::Upload(path)
+}
+
+#[test]
+fn drop_uses_video_coordinates_and_skips_bars_and_legacy_peers() {
+    let job = |x, y, cap| drop_job("a.png".into(), Some((x, y)), cap, 800, 600, 1000, 640, 40, false);
+    assert!(matches!(job(500., 340., true), Job::Drop(_, [0.5, 0.5])));
+    assert!(matches!(job(10., 340., true), Job::Upload(_)));
+    assert!(matches!(job(500., 10., true), Job::Upload(_)));
+    assert!(matches!(job(500., 340., false), Job::Upload(_)));
+}
+
 fn map_window_pos_to_norm(
     pos_x: f64,
     pos_y: f64,
@@ -981,10 +1085,13 @@ unsafe extern "system" fn viewer_ime_drop_wndproc(
                         }
                     }
                 }
+                let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+                let at = (windows_sys::Win32::UI::Shell::DragQueryPoint(hdrop, &mut pt) != 0)
+                    .then_some((pt.x as f64, pt.y as f64));
                 drag_finish(hdrop);
                 if !paths.is_empty() {
                     if let Some(proxy) = proxy_opt {
-                        let _ = proxy.send_event(ViewerEvent::DroppedFiles(paths));
+                        let _ = proxy.send_event(ViewerEvent::DroppedFiles(paths, at));
                     }
                 }
             }
@@ -1206,6 +1313,19 @@ fn codec_detail_label(c: VideoCodec, b: EncoderBackend) -> String {
     format!("{cs}/{bs}")
 }
 
+fn record_present(last_present: &mut Option<Instant>, present_gaps: &mut std::collections::VecDeque<u32>) {
+    let now = Instant::now();
+    if let Some(prev) = last_present.replace(now) {
+        let us = now.duration_since(prev).as_micros();
+        if us > 2_000_000 {
+            present_gaps.clear();
+        } else {
+            if present_gaps.len() == 512 { present_gaps.pop_front(); }
+            present_gaps.push_back(us as u32);
+        }
+    }
+}
+
 fn fmt_bytes_human(n: usize) -> String {
     if n < 1024 {
         format!("{n} B")
@@ -1216,48 +1336,54 @@ fn fmt_bytes_human(n: usize) -> String {
     }
 }
 
-fn spawn_file_upload(
-    path: PathBuf,
-    ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
-    proxy: tao::event_loop::EventLoopProxy<ViewerEvent>,
-) {
-    std::thread::spawn(move || {
-        let Some(name) = path.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
-            let _ = proxy.send_event(ViewerEvent::Toast("无法识别文件名".into()));
-            return;
-        };
-        let Ok(meta) = std::fs::metadata(&path) else {
-            let _ = proxy.send_event(ViewerEvent::Toast(format!("无法读取文件: {name}")));
-            return;
-        };
-        if meta.is_dir() {
-            let _ = proxy.send_event(ViewerEvent::Toast(format!(
-                "暂不支持直接拖拽文件夹「{name}」，请压缩或拖入文件"
-            )));
-            return;
-        }
-        let max_bytes = (MAX_FRAME_BYTES - 8192) as u64;
-        if meta.len() > max_bytes {
-            let _ = proxy.send_event(ViewerEvent::Toast(format!(
-                "单文件暂限 30MB 以内（当前 {}）",
-                fmt_bytes_human(meta.len() as usize)
-            )));
-            return;
-        }
-        info!("viewer: uploading file '{}' ({} bytes)", name, meta.len());
-        let _ = proxy.send_event(ViewerEvent::Toast(format!(
-            "正在上传 {name} ({})...",
-            fmt_bytes_human(meta.len() as usize)
-        )));
-        match std::fs::read(&path) {
-            Ok(data) => {
-                let _ = ctrl_tx.send(ControlMsg::FilePush { name, data });
-            }
-            Err(e) => {
-                let _ = proxy.send_event(ViewerEvent::Toast(format!("读取文件失败: {e}")));
-            }
-        }
+use crate::transfer::{self, Job};
+type FileQueue = Arc<Mutex<Option<(mpsc::Sender<Job>, mpsc::Sender<()>)>>>;
+
+fn enqueue_file(queue: &FileQueue, job: Job, proxy: &tao::event_loop::EventLoopProxy<ViewerEvent>) {
+    let result = queue.lock().ok().and_then(|slot| {
+        slot.as_ref().map(|(tx, _)| tx.try_send(job))
     });
+    let msg = match result {
+        Some(Ok(())) => return,
+        Some(Err(mpsc::error::TrySendError::Full(_))) => "文件队列已满，请稍后重试",
+        _ => "请在直连成功后传输文件",
+    };
+    let _ = proxy.send_event(ViewerEvent::Toast(msg.into()));
+}
+
+async fn legacy_transfer(
+    job: Job,
+    bulk: &mpsc::Sender<ControlMsg>,
+    ctrl: &mpsc::UnboundedSender<ControlMsg>,
+    replies: &mut mpsc::Receiver<ControlMsg>,
+) -> Result<Option<PathBuf>> {
+    match job {
+        Job::Upload(path) | Job::Drop(path, _) => {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+            if !transfer::valid_name(&name) { bail!("文件名无效"); }
+            let data = tokio::task::spawn_blocking(move || transfer::read_legacy(&path)).await??;
+            bulk.send(ControlMsg::FilePush { name, data }).await?;
+            match replies.recv().await {
+                Some(ControlMsg::FilePushAck { ok: true, .. }) => {}
+                Some(ControlMsg::FilePushAck { error, .. }) => bail!("{}", error.unwrap_or_default()),
+                _ => bail!("未收到上传确认"),
+            }
+            Ok(None)
+        }
+        Job::Download(rel_path) => {
+            ctrl.send(ControlMsg::FilePullReq { rel_path })?;
+            let Some(ControlMsg::FileData { name, data, error }) = replies.recv().await else {
+                bail!("下载中断");
+            };
+            if let Some(e) = error { bail!("{e}"); }
+            if !transfer::valid_name(&name) || data.len() as u64 > uu_proto::MAX_FILE_TRANSFER_BYTES {
+                bail!("文件名无效或超出旧版传输限制");
+            }
+            let dir = local_download_dir();
+            let saved = tokio::task::spawn_blocking(move || transfer::save_legacy(&dir, &name, &data)).await??;
+            Ok(Some(saved))
+        }
+    }
 }
 
 struct ViewerStatsOverlay {
@@ -1410,7 +1536,7 @@ impl ViewerStatsOverlay {
             .unwrap_or_else(|_| "\"\"".into());
         let link_js = serde_json::to_string(link_mode).unwrap_or_else(|_| "\"QUIC\"".into());
         let js = format!(
-            "if(window.__updateStats)window.__updateStats({{mode:{},w:{},h:{},fps:{},kbps:{},rtt:{},jitter:{:.1},age_ms:{},dec_ms:{:.2},pres_ms:{:.2},elapsed:{},d3d:{},cas:{},codec:{},codec_detail:{},link_mode:{},acq_ms:{:.2},copy_ms:{:.2},map_ms:{:.2},enc_ms:{:.2},avg_frame_b:{},dirty_rects:{:.2},macro_rects:{},jpeg_q:{},chroma_444:{},zero_copy_gpu:{},is_dxgi:{},target_fps:{},privacy:{},audio_kbps:{},black_screen_guard:{}}});",
+            "if(window.__updateStats)window.__updateStats({{mode:{},w:{},h:{},fps:{},kbps:{},rtt:{},jitter:{:.1},age_ms:{},dec_ms:{:.2},pres_ms:{:.2},p95:{},p99:{},local_drops:{},decode_wait_ms:{},elapsed:{},d3d:{},cas:{},codec:{},codec_detail:{},link_mode:{},acq_ms:{:.2},copy_ms:{:.2},map_ms:{:.2},enc_ms:{:.2},avg_frame_b:{},dirty_rects:{:.2},macro_rects:{},jpeg_q:{},chroma_444:{},zero_copy_gpu:{},is_dxgi:{},target_fps:{},privacy:{},audio_kbps:{},black_screen_guard:{}}});",
             stats_mode,
             stats.w,
             stats.h,
@@ -1421,6 +1547,10 @@ impl ViewerStatsOverlay {
             stats.age_ms,
             stats.dec_ms,
             stats.pres_ms,
+            stats.gap_ms[0],
+            stats.gap_ms[1],
+            stats.local_drops,
+            stats.decode_wait_ms,
             stats.elapsed,
             stats.d3d,
             cas_active,
@@ -1784,6 +1914,7 @@ impl ViewerHud {
                 files_open: false,
                 view_only: false,
                 toast_open: false,
+                connection_open: false,
                 alert_open: false,
             },
         );
@@ -1836,6 +1967,18 @@ impl ViewerHud {
         }
         #[cfg(not(windows))]
         let _ = (viewer, layout);
+    }
+
+    fn push_session_diag(&self, samples: &std::collections::VecDeque<SessionDiagSample>) {
+        if let Ok(json) = serde_json::to_string(samples) {
+            let js = format!("if(window.__sessionDiag)window.__sessionDiag({json});");
+            let _ = self.webview.evaluate_script(&js);
+        }
+    }
+
+    fn session_diag_save_status(&self, ok: bool) {
+        let js = format!("if(window.__sessionDiagSaved)window.__sessionDiagSaved({ok});");
+        let _ = self.webview.evaluate_script(&js);
     }
 
     fn push_state(&self, st: HudStatePush<'_>) {
@@ -2271,7 +2414,71 @@ pub(crate) fn close_viewer_window_by_pid(_target_pid: u32) -> bool {
     false
 }
 
-/// Classifies a viewer window title into `"connecting"`, `"connected"`, or `"failed"` so the
+/// Separate the viewer's session state from its localized window title. The dashboard
+/// reads this Win32 property on the viewer window, rather than guessing from its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum ViewerPhase {
+    Connecting = 1,
+    WaitingForFrame = 2,
+    Reconnecting = 3,
+    Connected = 4,
+    Failed = 5,
+}
+
+impl ViewerPhase {
+    fn dashboard_state(raw: usize) -> Option<&'static str> {
+        match raw {
+            1..=3 => Some("connecting"),
+            4 => Some("connected"),
+            5 => Some("failed"),
+            _ => None,
+        }
+    }
+}
+
+fn set_viewer_phase(window: &tao::window::Window, phase: ViewerPhase) {
+    #[cfg(windows)]
+    unsafe {
+        use tao::platform::windows::WindowExtWindows;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SetPropW;
+        let _ = SetPropW(
+            window.hwnd() as _,
+            windows_sys::w!("UULiteViewerPhase"),
+            phase as usize as _,
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = (window, phase);
+}
+
+fn decode_viewer_view_only(raw: usize) -> Option<bool> {
+    match raw {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+fn publish_viewer_view_only(window: &Window, view_only: bool) {
+    #[cfg(windows)]
+    unsafe {
+        use tao::platform::windows::WindowExtWindows;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SetPropW;
+        // Null means the property is absent, so two distinct non-null values
+        // are necessary for the dashboard to distinguish Control and Watch.
+        let raw = if view_only { 2usize } else { 1usize };
+        let _ = SetPropW(
+            window.hwnd() as _,
+            windows_sys::w!("UULiteViewerRole"),
+            raw as _,
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = (window, view_only);
+}
+
+/// Fallback for viewer windows that do not expose the phase property. Classifies a title into `"connecting"`, `"connected"`, or `"failed"` so the
 /// main dashboard never falsely claims "本机正在观看/控制此电脑" while the viewer is actually
 /// displaying a rejection / connection-failed dialog.
 pub(crate) fn classify_viewer_title_state(title: &str) -> &'static str {
@@ -2281,6 +2488,9 @@ pub(crate) fn classify_viewer_title_state(title: &str) -> &'static str {
         || t.contains("正在连接")
         || t.contains("连接中")
         || t.contains("正在重连")
+        || t.contains("正在优化重连")
+        || t.contains("正在重新连接")
+        || t.contains("正在等待桌面画面")
         || t.contains("快速重试")
     {
         return "connecting";
@@ -2301,17 +2511,18 @@ pub(crate) fn classify_viewer_title_state(title: &str) -> &'static str {
     "connected"
 }
 
-/// Queries the live connection state of a viewer child process from its main window title.
+/// Queries the viewer child window for live connection phase and effective role.
 #[cfg(windows)]
-pub(crate) fn query_viewer_state_by_pid(target_pid: u32) -> &'static str {
+pub(crate) fn query_viewer_state_by_pid(target_pid: u32) -> (&'static str, Option<bool>) {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
+        EnumWindows, GetPropW, GetWindowTextW, GetWindowThreadProcessId,
     };
 
     struct Ctx {
         want_pid: u32,
         state: &'static str,
+        view_only: Option<bool>,
     }
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -2321,12 +2532,23 @@ pub(crate) fn query_viewer_state_by_pid(target_pid: u32) -> &'static str {
         if pid != ctx.want_pid {
             return 1;
         }
+        let raw = GetPropW(hwnd, windows_sys::w!("UULiteViewerPhase")) as usize;
+        if let Some(state) = ViewerPhase::dashboard_state(raw) {
+            ctx.state = state;
+            ctx.view_only = decode_viewer_view_only(
+                GetPropW(hwnd, windows_sys::w!("UULiteViewerRole")) as usize,
+            );
+            return 0;
+        }
         let mut buf = [0u16; 256];
         let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         if len > 0 {
             let title = String::from_utf16_lossy(&buf[..len as usize]);
             if title.starts_with("UU Lite 远程") {
                 ctx.state = classify_viewer_title_state(&title);
+                ctx.view_only = decode_viewer_view_only(
+                    GetPropW(hwnd, windows_sys::w!("UULiteViewerRole")) as usize,
+                );
                 return 0;
             }
         }
@@ -2336,16 +2558,17 @@ pub(crate) fn query_viewer_state_by_pid(target_pid: u32) -> &'static str {
     let mut ctx = Ctx {
         want_pid: target_pid,
         state: "connecting",
+        view_only: None,
     };
     unsafe {
         let _ = EnumWindows(Some(enum_cb), (&mut ctx as *mut Ctx) as LPARAM);
     }
-    ctx.state
+    (ctx.state, ctx.view_only)
 }
 
 #[cfg(not(windows))]
-pub(crate) fn query_viewer_state_by_pid(_target_pid: u32) -> &'static str {
-    "connected"
+pub(crate) fn query_viewer_state_by_pid(_target_pid: u32) -> (&'static str, Option<bool>) {
+    ("connected", None)
 }
 
 /// Restores and brings an existing remote desktop viewer window matching `peer_hint` (or any viewer).
@@ -2433,6 +2656,8 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
         wb = wb.with_undecorated_shadow(true);
     }
     let window = Arc::new(wb.build(&event_loop)?);
+    set_viewer_phase(&window, ViewerPhase::Connecting);
+    publish_viewer_view_only(&window, opts.view_only);
     #[cfg(windows)]
     {
         use tao::platform::windows::WindowExtWindows;
@@ -2536,6 +2761,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
     let last_img_clip_hash = Arc::new(AtomicU64::new(0));
     let last_file_clip_hash = Arc::new(AtomicU64::new(0));
     let host_clip_files_capable = Arc::new(AtomicBool::new(false));
+    let drop_cap = Arc::new(AtomicBool::new(false));
     let host_drag_capable = Arc::new(AtomicBool::new(false));
     // Sequence + timestamp echo guard breaks lossy JPEG & CF_HDROP clipboard ping-pong loops.
     let remote_clip_seq = Arc::new(AtomicU32::new(0));
@@ -2591,7 +2817,9 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
         let _ = ctrl_tx.send(ControlMsg::SetAudio { enabled: false });
     }
     let (ack_tx, ack_rx) = mpsc::unbounded_channel::<ControlMsg>();
-    let (bulk_tx, bulk_rx) = mpsc::unbounded_channel::<ControlMsg>();
+    let files: FileQueue = Arc::new(Mutex::new(None));
+    let files_bg = files.clone();
+    let (bulk_tx, bulk_rx) = mpsc::channel::<ControlMsg>(2);
     let ctrl_rx_shared = Arc::new(tokio::sync::Mutex::new(ctrl_rx));
     let ack_rx_shared = Arc::new(tokio::sync::Mutex::new(ack_rx));
     let bulk_rx_shared = Arc::new(tokio::sync::Mutex::new(bulk_rx));
@@ -2660,8 +2888,12 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
     let clip_hash_bg = last_clip_hash.clone();
     let img_clip_hash_bg = last_img_clip_hash.clone();
     let host_clip_files_bg = host_clip_files_capable.clone();
+    let drop_bg = drop_cap.clone();
     let host_drag_bg = host_drag_capable.clone();
     let conn_bg = active_conn.clone();
+    let first_presented_epoch = Arc::new(AtomicU64::new(0));
+    let presented_epoch_net = first_presented_epoch.clone();
+    let viewer_window_net = Arc::downgrade(&window);
     let ctrl_bg = ctrl_tx.clone();
     let pres_us_bg = present_us_acc.clone();
     let pres_cnt_bg = present_cnt.clone();
@@ -2687,41 +2919,17 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
         rt.block_on(async move {
             let mut attempt: u32 = 0;
             let mut backoff_secs: u64 = 1;
+            let mut epoch = 0u64;
             while !stop_net.load(Ordering::Relaxed) {
-                // Re-probe live direct global IPv6 from EasyTier on every reconnect attempt so route hops
-                // never leave the viewer pinned to a stale IPv6 or degraded EasyTier relay path.
-                let mut cur_target = target;
-                let mut cur_opts = opts;
-                let overlay_cand = opts
-                    .fallback
-                    .filter(|a| a.ip().is_loopback() && (30001..=30254).contains(&a.port()))
-                    .or_else(|| {
-                        (target.ip().is_loopback() && (30001..=30254).contains(&target.port()))
-                            .then_some(target)
-                    });
-                if let Some(ov) = overlay_cand {
-                    let qport = std::env::var("UULITE_QUIC_PORT")
-                        .ok()
-                        .and_then(|s| s.parse::<u16>().ok())
-                        .filter(|&p| p > 0)
-                        .unwrap_or(48200);
-                    if let Some(live_v6) =
-                        tokio::task::spawn_blocking(move || crate::et::lookup_peer_direct_ipv6(ov.port(), qport))
-                            .await
-                            .ok()
-                            .flatten()
-                    {
-                        // Preserve LAN primary if already on LAN; otherwise promote fresh global IPv6 ahead of overlay.
-                        if cur_target.ip().is_loopback() || cur_target.is_ipv6() {
-                            cur_target = live_v6;
-                            cur_opts.fallback = Some(ov);
-                        }
-                    }
-                }
+                epoch += 1;
+                let session_start = Instant::now();
                 let res = quic_client_loop(
-                    cur_target,
+                    target,
+                    epoch,
+                    presented_epoch_net.clone(),
+                    viewer_window_net.clone(),
                     room_secret.clone(),
-                    cur_opts,
+                    opts,
                     vo_net.clone(),
                     fast_reconnect_net.clone(),
                     mode_switch_net.clone(),
@@ -2735,6 +2943,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     img_clip_hash_bg.clone(),
                     host_clip_files_bg.clone(),
                     host_drag_bg.clone(),
+                    drop_bg.clone(),
                     conn_bg.clone(),
                     pres_us_bg.clone(),
                     pres_cnt_bg.clone(),
@@ -2742,6 +2951,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     audio_bg.clone(),
                     ctrl_rx_shared.clone(),
                     ack_rx_shared.clone(),
+                    files_bg.clone(),
                     bulk_rx_shared.clone(),
                     ctrl_bg.clone(),
                     ack_tx.clone(),
@@ -2826,9 +3036,6 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                                 hint,
                                 can_watch,
                             });
-                            let _ = proxy.send_event(ViewerEvent::Status(format!(
-                                "UU Lite 远程 - {detail}"
-                            )));
                             // Park until user clicks "重新连接" or closes the window.
                             loop {
                                 if stop_net.load(Ordering::Relaxed) {
@@ -2853,14 +3060,20 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             let _ = proxy.send_event(ViewerEvent::StickyToast(
                                 "检测到链路波动/延迟跳升，正在快速重连最优路径...".into(),
                             ));
-                            let _ = proxy.send_event(ViewerEvent::Status(
-                                "UU Lite 远程 - 正在优化重连...".into(),
-                            ));
                             tokio::time::sleep(Duration::from_millis(260)).await;
                             continue;
                         }
+                        // A healthy session must not inherit a previous cold start's backoff.
+                        if session_start.elapsed() > Duration::from_secs(30) {
+                            attempt = 0;
+                            backoff_secs = 1;
+                        }
                         attempt = attempt.saturating_add(1);
-                        let toast_msg = if msg.contains("[PRE_WELCOME]") {
+                        let toast_msg = if let Some(reason) = msg.strip_prefix("[P2P] ") {
+                            format!("{reason}。仅直连，{backoff_secs} 秒后重试（第 {attempt} 次）")
+                        } else if msg.contains(FIRST_FRAME_TIMEOUT_TAG) {
+                            format!("未收到可显示的桌面画面，{backoff_secs} 秒后自动重连（第 {attempt} 次）")
+                        } else if msg.contains("[PRE_WELCOME]") {
                             format!(
                                 "远端握手中断（请确认被控端已更新至最新版 UU Lite），{}秒后自动重连 (第{}次)...",
                                 backoff_secs, attempt
@@ -2872,16 +3085,13 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             )
                         };
                         let _ = proxy.send_event(ViewerEvent::StickyToast(toast_msg));
-                        let _ = proxy.send_event(ViewerEvent::Status(format!(
-                            "UU Lite 远程 - 正在重连 ({attempt})..."
-                        )));
                         for _ in 0..(backoff_secs * 10) {
                             if stop_net.load(Ordering::Relaxed) {
                                 return;
                             }
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
-                        backoff_secs = (backoff_secs * 2).min(8);
+                        backoff_secs = (backoff_secs * 2).min(if msg.starts_with("[P2P]") { 2 } else { 8 });
                     }
                 }
             }
@@ -2890,6 +3100,21 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
 
     // Local 300ms clipboard watcher (files CF_HDROP + text + image CF_DIB, sequence + hash echo suppression).
     // Routed over the lower-priority `bulk_tx` channel so screenshots/files never block clicks/keys/ACKs.
+    let (paste_tx, paste_rx) = std::sync::mpsc::sync_channel::<u32>(2);
+    let paste_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let watch_paste = paste_seq.clone();
+    let paste_bulk = bulk_tx.clone();
+    let paste_ui = event_loop.create_proxy();
+    let paste_control = view_only_flag.clone();
+    std::thread::spawn(move || {
+        while let Ok(seq) = paste_rx.recv() {
+            if let Some(jpeg) = clipboard::read_image_jpeg()
+                .filter(|_| clipboard::sequence() == seq && !paste_control.load(Ordering::Acquire)) {
+                if paste_bulk.blocking_send(ControlMsg::PasteImage { jpeg }).is_ok() { continue; }
+            }
+            let _ = paste_ui.send_event(ViewerEvent::Toast("图片读取失败或剪贴板已变化，请重试".into()));
+        }
+    });
     let clip_tx = bulk_tx.clone();
     let clip_hash_watch = last_clip_hash.clone();
     let img_clip_watch = last_img_clip_hash.clone();
@@ -2950,7 +3175,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             "已同步剪贴板文件 {label} ({}) -> 远端直接 Ctrl+V 粘贴",
                             fmt_bytes_human(total_sz)
                         )));
-                        if clip_tx.send(ControlMsg::ClipboardFiles { files }).is_err() {
+                        if clip_tx.blocking_send(ControlMsg::ClipboardFiles { files }).is_err() {
                             break;
                         }
                     } else {
@@ -2961,23 +3186,25 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                 }
                 continue;
             }
-            if let Some(text) = clipboard::read_text() {
+            if let Some(text) = clipboard::read_text().filter(|_| !clipboard::has_bitmap()) {
                 if !text.is_empty() {
                     let h = clipboard::text_hash(&text);
                     if clip_hash_watch.swap(h, Ordering::Relaxed) != h {
                         info!("viewer: sending local clipboard ({} bytes)", text.len());
-                        if clip_tx.send(ControlMsg::ClipboardText { text }).is_err() {
+                        if clip_tx.blocking_send(ControlMsg::ClipboardText { text }).is_err() {
                             break;
                         }
                     }
                     continue;
                 }
             }
+            if seq != 0 && watch_paste.load(Ordering::Acquire) == seq { continue; }
             if let Some(jpeg) = clipboard::read_image_jpeg() {
+                if seq != clipboard::sequence() || (seq != 0 && watch_paste.load(Ordering::Acquire) == seq) { continue; }
                 let h = clipboard::bytes_hash(&jpeg);
                 if img_clip_watch.swap(h, Ordering::Relaxed) != h {
                     info!("viewer: sending local clipboard image ({} bytes)", jpeg.len());
-                    if clip_tx.send(ControlMsg::ClipboardImage { jpeg }).is_err() {
+                    if clip_tx.blocking_send(ControlMsg::ClipboardImage { jpeg }).is_err() {
                         break;
                     }
                 }
@@ -3004,6 +3231,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
     let mut files_open = false;
     let mut toast_open = true;
     let mut alert_open = false;
+    let mut waiting_epoch: Option<u64> = None;
     let mut sticky_toast: Option<String> = Some(format!("正在连接远端主机 {init_peer_label}..."));
     let mut pending_alert: Option<(String, String, String, bool)> = None;
     let mut pending_toast: Option<String> = None;
@@ -3039,6 +3267,9 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
     let mut gamepad_on = false;
     let mut active_codec = VideoCodec::TileJpeg;
     let mut active_backend = EncoderBackend::Lz4Fallback;
+    let mut diag_samples = std::collections::VecDeque::<SessionDiagSample>::with_capacity(45);
+    let mut last_diag_sample = None::<Instant>;
+    let mut last_peer_telemetry = None::<Instant>;
     let mut host_tel = HostTelemetry {
         target_fps: opts.fps,
         target_kbps: opts.kbps,
@@ -3048,9 +3279,12 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
     let mut top_inset_px: u32 = init_top_inset;
     let mut remote_host_name = init_peer_label;
     let mut link_mode_label = uu_proto::classify_link_addr(&target).to_string();
+    let mut image_paste_down = false;
     let mut mod_ctrl = false;
     let mut mod_alt = false;
     let mut mod_shift = false;
+    let mut last_present = None::<Instant>;
+    let mut present_gaps = std::collections::VecDeque::<u32>::with_capacity(512);
     let mut hud_stats = HudStats {
         w: opts.width,
         h: opts.height,
@@ -3061,6 +3295,9 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
         age_ms: 0,
         dec_ms: 0.0,
         pres_ms: 0.0,
+        gap_ms: [0; 2],
+        local_drops: 0,
+        decode_wait_ms: 0,
         elapsed: 0,
         d3d: d3d_presenter.is_some(),
     };
@@ -3159,6 +3396,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                 files_open,
                 view_only,
                 toast_open,
+                connection_open: sticky_toast.is_some(),
                 alert_open,
             }
         };
@@ -3328,17 +3566,18 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
 
                 // Fast lock-free GPU path: clone the lightweight COM ID3D11Texture2D handle
                 // under a ~10ns lock and drop `fb` immediately so the decode thread NEVER stalls.
-                let gpu_fast: Option<uu_media::d3d11_present::DecodedGpuFrame> =
+                let mut presented_epoch = None;
+                let gpu_fast: Option<(uu_media::d3d11_present::DecodedGpuFrame, u64)> =
                     if d3d_presenter.is_some() {
                         fb.try_lock().ok().and_then(|g| match &g.fmt {
-                            FrameFormat::GpuNv12(gf) => Some(gf.clone()),
+                            FrameFormat::GpuNv12(gf) => Some((gf.clone(), g.epoch)),
                             _ => None,
                         })
                     } else {
                         None
                     };
 
-                if let Some(gf) = gpu_fast {
+                if let Some((gf, frame_epoch)) = gpu_fast {
                     src_w = gf.width;
                     src_h = gf.height;
                     let mut d3d_failed = false;
@@ -3346,6 +3585,9 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         let mut res = d3d
                             .resize(dst_w, dst_h)
                             .and_then(|_| d3d.present_gpu_nv12(&gf));
+                        if res.is_ok() {
+                            presented_epoch = Some(frame_epoch);
+                        }
                         if let Err(ref first_err) = res {
                             warn!("viewer: D3D11 GPU present error ({first_err}), attempting GPU recovery");
                             #[cfg(windows)]
@@ -3375,6 +3617,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             present_us_acc
                                 .fetch_add(t_pres.elapsed().as_micros() as u64, Ordering::Relaxed);
                             present_cnt.fetch_add(1, Ordering::Relaxed);
+                            record_present(&mut last_present, &mut present_gaps);
                         }
                     }
                     if d3d_failed {
@@ -3389,6 +3632,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         }
                     }
                 } else if let Ok(guard) = fb.try_lock() {
+                    let has_frame = guard.dimensions().is_some();
                     if let Some((fw, fh)) = guard.dimensions() {
                         src_w = fw;
                         src_h = fh;
@@ -3409,6 +3653,11 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             FrameFormat::Empty => d3d.clear_dark(),
                         });
 
+                        // The recovery path below may only clear the swap chain, so only a
+                        // successfully submitted nonempty frame can finish connection setup.
+                        if has_frame && res.is_ok() {
+                            presented_epoch = Some(guard.epoch);
+                        }
                         // Self-heal once on GPU reset / device lost before falling back to softbuffer.
                         if let Err(ref first_err) = res {
                             warn!("viewer: D3D11 present error ({first_err}), attempting GPU recovery");
@@ -3456,6 +3705,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             present_us_acc
                                 .fetch_add(t_pres.elapsed().as_micros() as u64, Ordering::Relaxed);
                             present_cnt.fetch_add(1, Ordering::Relaxed);
+                            record_present(&mut last_present, &mut present_gaps);
                         }
                     }
 
@@ -3503,9 +3753,11 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                                         FrameFormat::GpuNv12(_) | FrameFormat::Empty => None,
                                     };
 
+                                    let mut rendered_frame = false;
                                     buf.fill(0x000D_111A);
                                     if let Some((data, sw, sh)) = bgra_view {
                                         if sw > 0 && sh > 0 && data.len() >= sw * sh * 4 {
+                                            rendered_frame = true;
                                             let inset = top_inset_px.min(dst_h.saturating_sub(1));
                                             let avail_h = dst_h.saturating_sub(inset).max(1);
                                             let (vx, vy, vw, vh) = if stretch {
@@ -3535,7 +3787,9 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                                             }
                                         }
                                     }
-                                    let _ = buf.present();
+                                    if buf.present().is_ok() && rendered_frame {
+                                        presented_epoch = Some(guard.epoch);
+                                    }
                                 }
                             }
                         }
@@ -3543,6 +3797,27 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                 } else {
                     // Never drop a frame due to transient lock contention; retry next tick.
                     dirty.store(true, Ordering::Release);
+                }
+                // A repaint of the last session (or clearing the back buffer) is not
+                // evidence that the new connection has produced a desktop.
+                if let Some(epoch) = presented_epoch.filter(|&epoch| Some(epoch) == waiting_epoch) {
+                    first_presented_epoch.store(epoch, Ordering::Release);
+                    waiting_epoch = None;
+                    set_viewer_phase(&window, ViewerPhase::Connected);
+                    window.set_title(&format!("UU Lite 远程 - {remote_host_name}"));
+                    sticky_toast = None;
+                    pending_toast = None;
+                    pending_alert = None;
+                    toast_open = false;
+                    alert_open = false;
+                    if hud_loaded {
+                        if let Some(ref h_ui) = hud {
+                            h_ui.show_toast("");
+                            h_ui.show_alert("", "", "", false);
+                            h_ui.reposition(&window, cur_layout!());
+                        }
+                    }
+                    sync_watch_overlay!();
                 }
             }};
         }
@@ -3608,16 +3883,6 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
             Event::UserEvent(ev) => match ev {
                 ViewerEvent::FrameReady => {
                     redraw_queued.store(false, Ordering::Release);
-                    if sticky_toast.take().is_some() || pending_alert.take().is_some() || alert_open {
-                        toast_open = false;
-                        alert_open = false;
-                        if let Some(ref h_ui) = hud {
-                            h_ui.show_toast("");
-                            h_ui.show_alert("", "", "", false);
-                            h_ui.reposition(&window, cur_layout!());
-                        }
-                        sync_watch_overlay!();
-                    }
                     if dirty.swap(false, Ordering::AcqRel) {
                         // Present directly onto the D3D11 SwapChain without waiting for low-priority
                         // Win32 WM_PAINT, preventing 500-1000Hz WM_MOUSEMOVE from starving video frames!
@@ -3628,18 +3893,31 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         }
                     }
                 }
-                ViewerEvent::Status(title) => {
-                    if !title.is_empty() {
-                        window.set_title(&title);
+                ViewerEvent::AwaitingFrame { epoch, host } => {
+                    waiting_epoch = Some(epoch);
+                    set_viewer_phase(&window, ViewerPhase::WaitingForFrame);
+                    if !host.is_empty() {
+                        remote_host_name = host;
                     }
-                }
-                ViewerEvent::HostName(name) => {
-                    if !name.is_empty() {
-                        remote_host_name = name;
-                        push_hud!();
+                    window.set_title(&format!("UU Lite 远程 - 正在等待桌面画面 {remote_host_name}"));
+                    let text = "握手完成，正在等待桌面画面…";
+                    sticky_toast = Some(text.into());
+                    pending_toast = None;
+                    toast_open = true;
+                    if hud_loaded {
+                        if let Some(ref h_ui) = hud {
+                            h_ui.reposition(&window, cur_layout!());
+                            h_ui.show_toast_sticky(text, true);
+                        }
                     }
+                    push_hud!();
+                    // If the UI already painted an immediate frame before processing this
+                    // state event, paint again so a stationary desktop can become ready.
+                    window.request_redraw();
                 }
                 ViewerEvent::LinkMode(mode) => {
+                    last_present = None;
+                    present_gaps.clear();
                     if !mode.is_empty() {
                         link_mode_label = mode;
                         push_stats!();
@@ -3676,10 +3954,33 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                 }
                 ViewerEvent::Stats(st) => {
                     hud_stats = st;
+                    if present_gaps.len() >= 100 && st.d3d {
+                        let mut gaps: Vec<_> = present_gaps.iter().copied().collect();
+                        gaps.sort_unstable();
+                        hud_stats.gap_ms = [95, 99].map(|p| {
+                            (gaps[(gaps.len() * p).div_ceil(100) - 1] + 500) / 1000
+                        });
+                    }
+                    if last_diag_sample.map_or(true, |at| at.elapsed() >= Duration::from_millis(800)) {
+                        last_diag_sample = Some(Instant::now());
+                        let fresh_tel = last_peer_telemetry
+                            .filter(|at| at.elapsed() < Duration::from_secs(4))
+                            .map(|_| &host_tel);
+                        if diag_samples.len() == 45 {
+                            diag_samples.pop_front();
+                        }
+                        diag_samples.push_back(session_diag_sample(hud_stats, fresh_tel));
+                        if menu_open {
+                            if let Some(ref h_ui) = hud {
+                                h_ui.push_session_diag(&diag_samples);
+                            }
+                        }
+                    }
                     push_hud!();
                     push_stats!();
                 }
                 ViewerEvent::HostTelemetry(tel) => {
+                    last_peer_telemetry = Some(Instant::now());
                     privacy_active = tel.privacy_active;
                     compat_gdi = tel.black_screen_guard;
                     if tel.target_fps > 0 {
@@ -3697,6 +3998,15 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     displays,
                     active_index,
                 } => {
+                    if let Some((ref previous, previous_index)) = cached_displays {
+                        if confirmed_monitor_changed(previous, previous_index, &displays, active_index) {
+                            if let Some(ref watch) = watch_ov {
+                                // Previous strokes belong to a different desktop image.
+                                // Do not broadcast a remote clear for a local display change.
+                                watch.clear_strokes();
+                            }
+                        }
+                    }
                     cached_displays = Some((displays.clone(), active_index));
                     if let Some(ref h_ui) = hud {
                         h_ui.push_displays(&displays, active_index);
@@ -3791,7 +4101,9 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     }
                 }
                 ViewerEvent::Toast(msg) => {
-                    sticky_toast = None;
+                    if sticky_toast.is_some() {
+                        return;
+                    }
                     toast_open = !msg.is_empty();
                     if hud_loaded {
                         if let Some(ref h_ui) = hud {
@@ -3803,6 +4115,10 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     }
                 }
                 ViewerEvent::StickyToast(msg) => {
+                    last_peer_telemetry = None;
+                    waiting_epoch = None;
+                    set_viewer_phase(&window, ViewerPhase::Reconnecting);
+                    window.set_title("UU Lite 远程 - 正在重连…");
                     if msg.is_empty() {
                         sticky_toast = None;
                         toast_open = false;
@@ -3829,6 +4145,8 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     hint,
                     can_watch,
                 } => {
+                    waiting_epoch = None;
+                    set_viewer_phase(&window, ViewerPhase::Failed);
                     sticky_toast = None;
                     toast_open = false;
                     alert_open = true;
@@ -3936,6 +4254,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     mode_switch_ms.store(now_us() / 1000, Ordering::Relaxed);
                     view_only = !controlling;
                     view_only_flag.store(view_only, Ordering::Release);
+                    publish_viewer_view_only(&window, view_only);
                     #[cfg(windows)]
                     {
                         use tao::platform::windows::WindowExtWindows;
@@ -3994,6 +4313,19 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         return;
                     }
                     match action.as_str() {
+                        "diag_refresh" if menu_open => {
+                            if let Some(ref h_ui) = hud {
+                                h_ui.push_session_diag(&diag_samples);
+                            }
+                            refocus_viewer = false;
+                        }
+                        "diag_save_local" if menu_open => {
+                            let ok = !diag_samples.is_empty() && save_session_diag(&diag_samples).is_ok();
+                            if let Some(ref h_ui) = hud {
+                                h_ui.session_diag_save_status(ok);
+                            }
+                            refocus_viewer = false;
+                        }
                         "hud_ready" => {
                             hud_loaded = true;
                             if let Some(ref h_ui) = hud {
@@ -4027,6 +4359,9 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             refocus_viewer = false;
                         }
                         "reconnect" => {
+                            waiting_epoch = None;
+                            set_viewer_phase(&window, ViewerPhase::Reconnecting);
+                            window.set_title("UU Lite 远程 - 正在重新连接…");
                             fast_reconnect_flag.store(true, Ordering::Release);
                             if let Ok(slot) = active_conn.lock() {
                                 if let Some(ref c) = *slot {
@@ -4043,6 +4378,9 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             refocus_viewer = false;
                         }
                         "retry_connect" => {
+                            waiting_epoch = None;
+                            set_viewer_phase(&window, ViewerPhase::Connecting);
+                            window.set_title("UU Lite 远程 - 正在重新连接…");
                             pending_alert = None;
                             alert_open = false;
                             let retry_msg = format!("正在重新连接 {remote_host_name}...");
@@ -4057,10 +4395,14 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             refocus_viewer = false;
                         }
                         "retry_view_only" => {
+                            waiting_epoch = None;
+                            set_viewer_phase(&window, ViewerPhase::Connecting);
+                            window.set_title("UU Lite 远程 - 正在重新连接…");
                             pending_alert = None;
                             alert_open = false;
                             view_only = true;
                             view_only_flag.store(true, Ordering::Release);
+                            publish_viewer_view_only(&window, true);
                             let retry_msg = format!("正在以观看模式加入 {remote_host_name}...");
                             sticky_toast = Some(retry_msg.clone());
                             toast_open = true;
@@ -4079,6 +4421,8 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             refocus_viewer = false;
                         }
                         "toast_done" => {
+                            // This signal belongs to a transient toast only. A stale timer
+                            // must never shrink the foreground connection status.
                             toast_open = false;
                             if let Some(ref h_ui) = hud {
                                 h_ui.reposition(&window, cur_layout!());
@@ -4313,11 +4657,14 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             refocus_viewer = false;
                         }
                         "file_pull" => {
-                            let _ = ctrl_tx.send(ControlMsg::FilePullReq { rel_path: arg.clone() });
-                            toast_open = true;
-                            if let Some(ref h_ui) = hud {
-                                h_ui.reposition(&window, cur_layout!());
-                                h_ui.show_toast(&format!("正在下载 {arg}..."));
+                            enqueue_file(&files, Job::Download(arg.clone()), &proxy_ev);
+                            refocus_viewer = false;
+                        }
+                        "file_cancel" => {
+                            if let Ok(slot) = files.lock() {
+                                if let Some((_, cancel)) = slot.as_ref() {
+                                    let _ = cancel.try_send(());
+                                }
                             }
                             refocus_viewer = false;
                         }
@@ -4329,11 +4676,11 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                                     h_ui.show_toast("观看模式不可上传文件，按 Alt+Shift+V 切换控制模式");
                                 }
                             } else {
-                                let tx = bulk_tx.clone();
+                                let tx = files.clone();
                                 let px = proxy_ev.clone();
                                 std::thread::spawn(move || {
                                     if let Some(path) = pick_local_file_win32() {
-                                        spawn_file_upload(path, tx, px);
+                                        enqueue_file(&tx, Job::Upload(path), &px);
                                     }
                                 });
                             }
@@ -4591,6 +4938,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             if want_view_only {
                                 view_only = true;
                                 view_only_flag.store(true, Ordering::Release);
+                                publish_viewer_view_only(&window, true);
                                 pending_mouse = None;
                                 release_all_rel_mouse!();
                                 release_mouse_capture(&window);
@@ -4743,7 +5091,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         Err(e) => warn!("viewer: stage remote clipboard files failed: {e}"),
                     }
                 }
-                ViewerEvent::DroppedFiles(paths) => {
+                ViewerEvent::DroppedFiles(paths, at) => {
                     if view_only {
                         toast_open = true;
                         if let Some(ref h_ui) = hud {
@@ -4752,7 +5100,9 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         }
                     } else {
                         for path in paths {
-                            spawn_file_upload(path, bulk_tx.clone(), proxy_ev.clone());
+                            let job = drop_job(path, at, drop_cap.load(Ordering::Acquire),
+                                src_w, src_h, win_w, win_h, top_inset_px, stretch);
+                            enqueue_file(&files, job, &proxy_ev);
                         }
                     }
                 }
@@ -4829,7 +5179,9 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             h_ui.show_toast("观看模式不可拖拽上传文件，按 Alt+Shift+V 切换控制模式");
                         }
                     } else {
-                        spawn_file_upload(path, bulk_tx.clone(), proxy_ev.clone());
+                        let job = drop_job(path, query_client_cursor_pos(&window), drop_cap.load(Ordering::Acquire),
+                            src_w, src_h, win_w, win_h, top_inset_px, stretch);
+                        enqueue_file(&files, job, &proxy_ev);
                     }
                 }
                 WindowEvent::Moved(_) => {
@@ -4877,6 +5229,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     if had_fps {
                         push_hud!();
                     }
+                    image_paste_down = false;
                     mod_ctrl = false;
                     mod_alt = false;
                     mod_shift = false;
@@ -5072,6 +5425,23 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         KeyCode::ShiftLeft | KeyCode::ShiftRight => mod_shift = down,
                         _ => {}
                     }
+                    if event.physical_key == KeyCode::KeyV {
+                        if image_paste_down {
+                            image_paste_down = down;
+                            return;
+                        }
+                        if down && !event.repeat && mod_ctrl && !mod_alt && !mod_shift
+                            && !view_only && drop_cap.load(Ordering::Acquire) && clipboard::has_bitmap() {
+                            image_paste_down = true;
+                            let seq = clipboard::sequence();
+                            if paste_tx.try_send(seq).is_ok() {
+                                paste_seq.store(seq, Ordering::Release);
+                            } else {
+                                let _ = proxy_ev.send_event(ViewerEvent::Toast("图片粘贴队列已满，请稍后重试".into()));
+                            }
+                            return;
+                        }
+                    }
                     // Local shortcut: Ctrl+Alt+G releases active game auto-lock OR toggles manual FPS lock.
                     if down && event.physical_key == KeyCode::KeyG && mod_ctrl && mod_alt && !mod_shift {
                         if !fps_mouse && auto_rel_mouse {
@@ -5115,6 +5485,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         if !view_only {
                             view_only = true;
                             view_only_flag.store(true, Ordering::Release);
+                            publish_viewer_view_only(&window, true);
                             release_all_rel_mouse!();
                             release_mouse_capture(&window);
                             pending_mouse = None;
@@ -5415,6 +5786,164 @@ fn spawn_sys_key_hook(
     });
 }
 
+/// Race transport handshakes only. Dropping the other future cancels its dial.
+/// Hello (and therefore control ownership) is sent exactly once, after selection.
+async fn first_connected<T>(
+    primary: impl std::future::Future<Output = Result<T>>,
+    alternate: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::pin!(primary, alternate);
+    tokio::select! {
+        biased;
+        a = &mut primary => match a {
+            Ok(v) => Ok(v),
+            Err(e) => alternate.await.map_err(|other| anyhow::anyhow!("{e}; {other}")),
+        },
+        b = &mut alternate => match b {
+            Ok(v) => Ok(v),
+            Err(e) => primary.await.map_err(|other| anyhow::anyhow!("{other}; {e}")),
+        },
+    }
+}
+
+/// Give a late native candidate a bounded opportunity to demonstrate better
+/// path quality. Only the selected connection sends the application Hello.
+async fn prefer_native_route<T: Clone, Q>(
+    native: impl std::future::Future<Output = Result<T>>,
+    overlay: impl std::future::Future<Output = Result<T>>,
+    grace: Duration,
+    sample: impl Fn(T) -> Q,
+    better: impl Fn(&Q::Output, &Q::Output) -> bool,
+) -> Result<T>
+where
+    Q: std::future::Future,
+{
+    tokio::pin!(native, overlay);
+    tokio::select! {
+        biased;
+        n = &mut native => match n {
+            Ok(v) => Ok(v),
+            Err(e) => overlay.await.map_err(|other| anyhow::anyhow!("{e}; {other}")),
+        },
+        o = &mut overlay => match o {
+            Ok(o) => {
+                let compare = async {
+                    let measure_overlay = async { Ok(sample(o.clone()).await) };
+                    let measure_native = async {
+                        let n = native.await?;
+                        let quality = sample(n.clone()).await;
+                        Ok::<_, anyhow::Error>((n, quality))
+                    };
+                    let ((n, native_quality), overlay_quality) =
+                        tokio::try_join!(measure_native, measure_overlay)?;
+                    Ok::<_, anyhow::Error>(better(&native_quality, &overlay_quality).then_some(n))
+                };
+                match tokio::time::timeout(grace, compare).await {
+                    Ok(Ok(Some(n))) => Ok(n),
+                    _ => Ok(o),
+                }
+            }
+            Err(e) => native.await.map_err(|other| anyhow::anyhow!("{other}; {e}")),
+        }
+    }
+}
+
+async fn dial_session(
+    ep: &quinn::Endpoint,
+    sock: &std::net::UdpSocket,
+    local_port: u16,
+    target: SocketAddr,
+    fallback: Option<SocketAddr>,
+    secret: &str,
+) -> Result<(quinn::Connection, SocketAddr)> {
+    let is_overlay = |a: &SocketAddr| a.ip().is_loopback() && (30001..=30254).contains(&a.port());
+    let alt = fallback.filter(|a| *a != target);
+    let overlay = alt.filter(is_overlay).or_else(|| is_overlay(&target).then_some(target));
+    let port = std::env::var("UULITE_QUIC_PORT").ok()
+        .and_then(|s| s.parse::<u16>().ok()).filter(|p| *p != 0).unwrap_or(48200);
+    let dial = |addr: SocketAddr| async move {
+        let addr_norm = uu_net::normalize_connect_addr(ep, addr);
+        let handshake = ep.connect(addr_norm, "uulite-v3.local")?;
+        let conn = tokio::time::timeout(Duration::from_millis(5500), handshake)
+            .await.map_err(|_| anyhow::anyhow!("QUIC handshake timeout for {addr}"))??;
+        Ok::<_, anyhow::Error>((conn, addr))
+    };
+    let Some(ov) = overlay else {
+        return match alt {
+            Some(other) => first_connected(dial(target), dial(other)).await,
+            None => dial(target).await,
+        };
+    };
+
+    let primary_native = (!is_overlay(&target)).then_some(target).or(alt.filter(|a| !is_overlay(a)));
+    // A peer can advertise native IPv6 even if its current EasyTier path is UDP4.
+    // Keep this candidate when the UI also has a LAN address for the same peer.
+    let advertised_v6 = std::env::var("UULITE_NATIVE_V6_CANDIDATE").ok()
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .filter(|a| Some(*a) != primary_native)
+        .filter(|a| matches!(a, SocketAddr::V6(v6) if uu_net::is_global_unicast_ipv6(*v6.ip())));
+
+    let dial_native = |addr: SocketAddr| async move {
+        if let SocketAddr::V6(v6) = addr {
+            if uu_net::is_global_unicast_ipv6(*v6.ip()) {
+                if uu_net::detect_outbound_global_ipv6(v6).is_none() {
+                    bail!("no usable local IPv6 route");
+                }
+                // The transport handshake and authenticated punch signal
+                // run together; neither waits for the other to start.
+                let attempt = dial(addr);
+                tokio::pin!(attempt);
+                return tokio::select! {
+                    result = &mut attempt => result,
+                    _ = try_ipv6_hole_punch(ep, sock, local_port, v6, ov, secret) => attempt.await,
+                };
+            }
+        }
+        dial(addr).await
+    };
+    let explicit = async {
+        match (primary_native, advertised_v6) {
+            (Some(a), Some(b)) => first_connected(dial_native(a), dial_native(b)).await,
+            (Some(a), None) | (None, Some(a)) => dial_native(a).await,
+            (None, None) => bail!("no registered native route"),
+        }
+    };
+    let discovered = async {
+        let (live, _) = crate::et::probe_route(ov.port(), port).await;
+        match live.filter(|a| Some(*a) != primary_native && Some(*a) != advertised_v6) {
+            Some(addr) => dial_native(addr).await,
+            None => bail!("no additional native route discovered"),
+        }
+    };
+    let overlay_dial = async {
+        if primary_native.is_some() {
+            // Let a LAN/native candidate go first without withholding overlay.
+            tokio::time::sleep(Duration::from_millis(90)).await;
+        }
+        dial(ov).await
+    };
+    let native = first_connected(explicit, discovered);
+    match prefer_native_route(
+        native,
+        overlay_dial,
+        Duration::from_millis(360),
+        |(conn, _)| async move { uu_net::route_quality::sample(&conn).await },
+        uu_net::route_quality::prefer_native,
+    ).await {
+        Ok(winner) => Ok(winner),
+        Err(e) => {
+            let (_, tunnel) = crate::et::probe_route(ov.port(), port).await;
+            let reason = match tunnel {
+                Some(t) if t.proto == "relay" => "设备可见，P2P 打洞尚未成功".to_string(),
+                Some(t) => format!("找到 {} 直连，但远端 QUIC 握手失败", t.proto.to_uppercase()),
+                None => "未发现远端直连路径，请检查两端网络状态".to_string(),
+            };
+            warn!("direct connection failed: {reason} ({e})");
+            bail!("[P2P] {reason}")
+        }
+    }
+}
+
 /// Executes a 1-RTT bidirectional IPv6 UDP hole-punch via the EasyTier fallback channel so both
 /// endpoints' home-router IPv6 SPI firewalls admit direct native IPv6 QUIC packets.
 /// Returns `false` immediately (0ms) if this host has no global unicast IPv6 route to `target_v6`.
@@ -5479,6 +6008,9 @@ async fn try_ipv6_hole_punch(
 #[allow(clippy::too_many_arguments)]
 async fn quic_client_loop(
     target: SocketAddr,
+    epoch: u64,
+    presented_epoch: Arc<AtomicU64>,
+    viewer_window: std::sync::Weak<Window>,
     room_secret: String,
     opts: ViewerOpts,
     view_only_flag: Arc<AtomicBool>,
@@ -5494,6 +6026,7 @@ async fn quic_client_loop(
     last_img_clip_hash: Arc<AtomicU64>,
     host_clip_files_capable: Arc<AtomicBool>,
     host_drag_capable: Arc<AtomicBool>,
+    drop_cap: Arc<AtomicBool>,
     active_conn: Arc<Mutex<Option<quinn::Connection>>>,
     present_us_acc: Arc<AtomicU64>,
     present_cnt: Arc<AtomicU32>,
@@ -5501,67 +6034,20 @@ async fn quic_client_loop(
     audio_player: Arc<WasapiPlayer>,
     ctrl_rx_shared: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<ControlMsg>>>,
     ack_rx_shared: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<ControlMsg>>>,
-    bulk_rx_shared: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<ControlMsg>>>,
+    files: FileQueue,
+    bulk_rx_shared: Arc<tokio::sync::Mutex<mpsc::Receiver<ControlMsg>>>,
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
     ack_tx: mpsc::UnboundedSender<ControlMsg>,
     proxy: tao::event_loop::EventLoopProxy<ViewerEvent>,
 ) -> Result<()> {
     let (endpoint, local_ep_addr, client_punch_sock) = uu_net::create_quic_endpoint_with_punch(0)?;
-    let dial_primary = uu_net::normalize_connect_addr(&endpoint, target);
-    let (conn, active_target) = if let Some(fb) = opts.fallback.filter(|&a| a != target) {
-        let dial_fb = uu_net::normalize_connect_addr(&endpoint, fb);
-        let should_try_primary = match target {
-            SocketAddr::V6(v6) if uu_net::is_global_unicast_ipv6(*v6.ip()) => {
-                try_ipv6_hole_punch(
-                    &endpoint,
-                    &client_punch_sock,
-                    local_ep_addr.port(),
-                    v6,
-                    fb,
-                    &room_secret,
-                )
-                .await
-            }
-            _ => true,
-        };
-        let connect_with_fast_timeout = |addr: SocketAddr| {
-            let ep = endpoint.clone();
-            async move {
-                let connecting = ep.connect(addr, "uulite-v3.local")?;
-                let c = tokio::time::timeout(Duration::from_millis(5500), connecting)
-                    .await
-                    .map_err(|_| anyhow::anyhow!("QUIC 握手超时（5.5s），正在快速重试"))??;
-                Ok::<quinn::Connection, anyhow::Error>(c)
-            }
-        };
-        if !should_try_primary {
-            (connect_with_fast_timeout(dial_fb).await?, fb)
-        } else {
-            // Fast-fail LAN / Direct IPv6 probe (1150ms), then seamlessly fall back to EasyTier P2P overlay.
-            match tokio::time::timeout(
-                Duration::from_millis(1150),
-                endpoint.connect(dial_primary, "uulite-v3.local")?,
-            )
-            .await
-            {
-                Ok(Ok(c)) => (c, target),
-                Ok(Err(e)) => {
-                    warn!("primary QUIC {} failed ({e}), falling back to {}", target, fb);
-                    (connect_with_fast_timeout(dial_fb).await?, fb)
-                }
-                Err(_) => {
-                    warn!("primary QUIC {} timed out (1150ms), falling back to {}", target, fb);
-                    (connect_with_fast_timeout(dial_fb).await?, fb)
-                }
-            }
-        }
-    } else {
-        let connecting = endpoint.connect(dial_primary, "uulite-v3.local")?;
-        let c = tokio::time::timeout(Duration::from_millis(5500), connecting)
-            .await
-            .map_err(|_| anyhow::anyhow!("QUIC 握手超时（5.5s），正在快速重试"))??;
-        (c, target)
-    };
+    let dial_started = Instant::now();
+    let (conn, active_target) = dial_session(
+        &endpoint, &client_punch_sock, local_ep_addr.port(), target, opts.fallback, &room_secret
+    ).await?;
+    info!("direct QUIC handshake complete route={} elapsed_ms={} rtt_ms={}",
+        uu_proto::classify_link_addr(&active_target), dial_started.elapsed().as_millis(),
+        conn.rtt().as_millis());
     if let Ok(mut slot) = active_conn.lock() {
         *slot = Some(conn.clone());
     }
@@ -5600,10 +6086,11 @@ async fn quic_client_loop(
     )
     .await?;
 
-    let welcome: ControlMsg = read_frame(&mut recv)
+    let welcome: ControlMsg = tokio::time::timeout(Duration::from_secs(12), read_frame(&mut recv))
         .await
+        .map_err(|_| anyhow::anyhow!("[PRE_WELCOME] timed out waiting for host"))?
         .map_err(|e| anyhow::anyhow!("[PRE_WELCOME] {e}"))?;
-    let (remote_host, init_w, init_h, codec) = match welcome {
+    let (init_w, init_h, codec) = match welcome {
         ControlMsg::Welcome {
             host_name,
             width,
@@ -5616,14 +6103,10 @@ async fn quic_client_loop(
                 "welcome from {} ({}x{}@{}fps, codec={:?}, backend={:?})",
                 host_name, width, height, fps, codec, backend
             );
-            let _ = proxy.send_event(ViewerEvent::HostName(host_name.clone()));
+            let _ = proxy.send_event(ViewerEvent::AwaitingFrame { epoch, host: host_name.clone() });
             let _ = proxy.send_event(ViewerEvent::CodecInfo(codec, backend));
             let _ = proxy.send_event(ViewerEvent::Geometry(width, height));
-            let _ = proxy.send_event(ViewerEvent::Status(format!(
-                "UU Lite 远程 - {}",
-                host_name
-            )));
-            (host_name, width, height, codec)
+            (width, height, codec)
         }
         ControlMsg::Reject { reason } => {
             conn.close(0u32.into(), b"rejected");
@@ -5632,6 +6115,8 @@ async fn quic_client_loop(
         _ => bail!("unexpected handshake response"),
     };
 
+    let first_frame_deadline = tokio::time::Instant::now() + FIRST_FRAME_TIMEOUT;
+
     // 3-tier biased writer + dedicated out-of-band bulk uni-stream (`UFC3`):
     // - `writer_handle` handles ONLY interactive input/control (`ctrl_rx`) + `FrameAck` (`ack_rx`)
     //   (plus legacy fallback bulk if connected to a pre-v3.9.14 host).
@@ -5639,6 +6124,7 @@ async fn quic_client_loop(
     //   low-priority QUIC `open_uni()` stream with gentle WAN pacing so dragging a 15-30 MB file
     //   NEVER blocks `FrameAck`, clicks, keys, or video frames!
     host_clip_files_capable.store(false, Ordering::Release);
+    drop_cap.store(false, Ordering::Release);
     host_drag_capable.store(false, Ordering::Release);
     let host_bulk_uni_capable = Arc::new(AtomicBool::new(false));
     let host_fast_ack_capable = Arc::new(AtomicBool::new(false));
@@ -5647,8 +6133,126 @@ async fn quic_client_loop(
     let last_ctrl_rx_us = Arc::new(AtomicU64::new(now_us()));
     let bulk_uploading = Arc::new(AtomicBool::new(false));
     let bulk_up_wr = bulk_uploading.clone();
-    let (legacy_bulk_tx, mut legacy_bulk_rx) = mpsc::unbounded_channel::<ControlMsg>();
+    let (legacy_bulk_tx, mut legacy_bulk_rx) = mpsc::channel::<ControlMsg>(1);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let first_frame_decoded = Arc::new(AtomicBool::new(false));
+    let first_frame_timed_out = Arc::new(AtomicBool::new(false));
+    {
+        // Start this before accepting video: a peer can keep the control channel alive
+        // without ever opening a readable video stream. Closing QUIC wakes both readers.
+        let mut stop = stop_rx.clone();
+        let conn = conn.clone();
+        let decoded = first_frame_decoded.clone();
+        let timed_out = first_frame_timed_out.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = stop.changed() => {}
+                _ = conn.closed() => {}
+                _ = tokio::time::sleep_until(first_frame_deadline) => {
+                    let presented = presented_epoch.load(Ordering::Acquire);
+                    let decoded = decoded.load(Ordering::Acquire);
+                    let minimized = viewer_window.upgrade().is_some_and(|window| window.is_minimized());
+                    if !first_frame_deadline_satisfied(epoch, presented, decoded, minimized) {
+                        timed_out.store(true, Ordering::Release);
+                        conn.close(2u32.into(), b"first_frame_timeout");
+                    }
+                }
+            }
+        });
+    }
+    let (jobs, mut jobs_rx) = mpsc::channel::<Job>(16);
+    let (cancel, mut cancel_rx) = mpsc::channel::<()>(1);
+    if let Ok(mut slot) = files.lock() { *slot = Some((jobs, cancel)); }
+    let (reply_tx, mut replies) = mpsc::channel::<ControlMsg>(1);
+    let file_cap = Arc::new(AtomicBool::new(false));
+    {
+        let conn = conn.clone();
+        let cap = file_cap.clone();
+        let mut stop = stop_rx.clone();
+        let legacy = legacy_bulk_tx.clone();
+        let ctrl = ctrl_tx.clone();
+        let rel = last_file_rel.clone();
+        let proxy = proxy.clone();
+        tokio::spawn(async move {
+            let notify = |s| { let _ = proxy.send_event(ViewerEvent::Toast(s)); };
+            let transfers = async {
+                let mut legacy_ok = true;
+                loop {
+                    let job = tokio::select! {
+                        biased;
+                        _ = cancel_rx.recv() => {
+                            while jobs_rx.try_recv().is_ok() {}
+                            if cancel_rx.is_closed() { break; }
+                            notify("已清空文件队列".into());
+                            continue;
+                        }
+                        next = jobs_rx.recv() => match next { Some(j) => j, None => break }
+                    };
+                    let is_drop = matches!(&job, Job::Drop(..));
+                    let name = match &job {
+                        Job::Upload(p) | Job::Drop(p, _) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                        Job::Download(n) => n.clone(),
+                    };
+                    notify(format!("正在传输 {name}"));
+                    if !cap.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                    let result = if cap.load(Ordering::Acquire) {
+                        let downloads = local_download_dir();
+                        tokio::select! {
+                            _ = cancel_rx.recv() => {
+                                while jobs_rx.try_recv().is_ok() {}
+                                notify("已请求停止并清空队列；已保存的文件会保留".into());
+                                continue;
+                            }
+                            res = transfer::client(&conn, &job, &downloads, notify) => res,
+                        }
+                    } else if legacy_ok {
+                        // Old replies have no ID. Never apply a late ACK to a different file.
+                        tokio::select! {
+                            _ = cancel_rx.recv() => {
+                                legacy_ok = false;
+                                while jobs_rx.try_recv().is_ok() {}
+                                notify("已清空队列，旧版传输可能仍会完成，重新连接后可继续传输".into());
+                                continue;
+                            }
+                            result = tokio::time::timeout(Duration::from_secs(120),
+                                legacy_transfer(job, &legacy, &ctrl, &mut replies)) => {
+                                result.unwrap_or_else(|_| {
+                                    legacy_ok = false;
+                                    Err(anyhow::anyhow!("旧版传输超时，请重新连接"))
+                                })
+                            }
+                        }
+                    } else {
+                        Err(anyhow::anyhow!("请重连后继续旧版文件传输"))
+                    };
+                    match result {
+                        Ok(None) => {
+                            let rel_path = rel.lock().map(|p| p.clone()).unwrap_or_default();
+                            let _ = ctrl.send(ControlMsg::FileListReq { rel_path });
+                            if is_drop {
+                                notify(format!("{name} 已上传，未自动放入时可在共享目录取回"));
+                            } else {
+                                notify(format!("已上传 {name} 至远端共享目录"));
+                            }
+                        }
+                        Ok(Some(saved)) => {
+                            let file_name = saved.file_name().map(|n| n.to_string_lossy());
+                            let file_name = file_name.as_deref().unwrap_or(&name);
+                            notify(format!("已下载 {file_name} 至 Downloads/UULite"));
+                        }
+                        Err(e) => notify(format!("文件传输失败 {name} · {e}")),
+                    }
+                }
+            };
+            tokio::select! {
+                _ = stop.changed() => {}
+                _ = conn.closed() => {}
+                _ = transfers => {}
+            }
+        });
+    }
     let mut writer_stop = stop_rx.clone();
     let conn_wr = conn.clone();
     let fast_ack_wr = host_fast_ack_capable.clone();
@@ -5782,7 +6386,7 @@ async fn quic_client_loop(
                                 break;
                             }
                         }
-                    } else if legacy_bulk_tx.send(msg).is_err() {
+                    } else if legacy_bulk_tx.send(msg).await.is_err() {
                         break;
                     }
                 }
@@ -5803,6 +6407,8 @@ async fn quic_client_loop(
                         _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
                     }
                 }
+                let _ = conn_cap.send_datagram(transfer::DROP_CAP.to_vec().into());
+                let _ = conn_cap.send_datagram(transfer::CAP.to_vec().into());
                 let _ = conn_cap.send_datagram(uu_proto::fec::CAP_PROBE_V3.to_vec().into());
                 let _ = conn_cap.send_datagram(uu_proto::fec::CAP_PROBE_V2.to_vec().into());
                 let _ = conn_cap.send_datagram(uu_proto::fec::FEC_CAP_PROBE.to_vec().into());
@@ -5814,7 +6420,11 @@ async fn quic_client_loop(
 
     // Audio + Remote-Cursor + RS-FEC Video + UDP Pong datagram receiver task
     // (zero-HoL-blocking `UF` RS-FEC video shards, `UA` stereo ADPCM, `UC` cursor, `UP` pong & capability echoes).
-    let (fec_dg_tx, mut fec_dg_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (fec_dg_tx, mut fec_dg_rx) = mpsc::channel(512);
+    let fec_queue_drops = Arc::new(AtomicU32::new(0));
+    let drops_dg = fec_queue_drops.clone();
+    let decode_wait_us = Arc::new(AtomicU64::new(0));
+    let wait_st = decode_wait_us.clone();
     let conn_dgram = conn.clone();
     let audio_rx_player = audio_player.clone();
     let dgram_proxy = proxy.clone();
@@ -5837,7 +6447,13 @@ async fn quic_client_loop(
                 dg = conn_dgram.read_datagram() => {
                     match dg {
                         Ok(bytes) => {
-                            if bytes.as_ref() == uu_proto::fec::CAP_PROBE_V3 {
+                            if bytes.as_ref() == transfer::DROP_CAP {
+                                file_cap.store(true, Ordering::Release);
+                                bulk_uni_dg.store(true, Ordering::Release);
+                                drop_cap.store(true, Ordering::Release);
+                            } else if bytes.as_ref() == transfer::CAP {
+                                file_cap.store(true, Ordering::Release);
+                            } else if bytes.as_ref() == uu_proto::fec::CAP_PROBE_V3 {
                                 clip_files_dg.store(true, Ordering::Release);
                                 if !bulk_uni_dg.swap(true, Ordering::AcqRel) {
                                     info!("viewer: host confirmed v3.9.14 Out-of-Band Bulk Stream + ClipboardFiles (UFC3)");
@@ -5873,7 +6489,13 @@ async fn quic_client_loop(
                             } else if bytes.len() > uu_proto::fec::FEC_HEADER_LEN
                                 && bytes[0..2] == uu_proto::fec::FEC_MAGIC
                             {
-                                let _ = fec_dg_tx.try_send(bytes.to_vec());
+                                match fec_dg_tx.try_send(bytes) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        drops_dg.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                }
                             } else if bytes.len() == 12 && bytes[0] == b'U' && bytes[1] == b'C' {
                                 let visible = (bytes[2] & 0x80) != 0;
                                 let shape = bytes[2] & 0x7F;
@@ -5943,7 +6565,6 @@ async fn quic_client_loop(
     let rtt_in = rtt_ms.clone();
     let jitter_in = rtt_jitter_x10.clone();
     let file_rel_in = last_file_rel.clone();
-    let ctrl_in_tx = ctrl_tx.clone();
     tokio::spawn(async move {
         let mut prev_rtt: Option<u64> = None;
         let mut jitter_ema: f32 = 0.0;
@@ -6023,48 +6644,8 @@ async fn quic_client_loop(
                         error,
                     });
                 }
-                ControlMsg::FileData { name, data, error } => {
-                    if let Some(err) = error {
-                        let _ = proxy_in.send_event(ViewerEvent::Toast(format!("下载失败: {err}")));
-                    } else {
-                        let dir = local_download_dir();
-                        let safe_name = std::path::Path::new(&name)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("download.bin")
-                            .to_string();
-                        let out = dir.join(&safe_name);
-                        let sz = data.len();
-                        match std::fs::write(&out, &data) {
-                            Ok(()) => {
-                                info!("viewer: downloaded file to {}", out.display());
-                                let _ = proxy_in.send_event(ViewerEvent::Toast(format!(
-                                    "已下载 {safe_name} ({}) -> Downloads\\UULite",
-                                    fmt_bytes_human(sz)
-                                )));
-                            }
-                            Err(e) => {
-                                let _ = proxy_in
-                                    .send_event(ViewerEvent::Toast(format!("写入文件失败: {e}")));
-                            }
-                        }
-                    }
-                }
-                ControlMsg::FilePushAck { ok, error } => {
-                    if ok {
-                        let rel = file_rel_in
-                            .lock()
-                            .map(|g| g.clone())
-                            .unwrap_or_default();
-                        let _ = ctrl_in_tx.send(ControlMsg::FileListReq { rel_path: rel });
-                        let _ = proxy_in
-                            .send_event(ViewerEvent::Toast("文件已上传至远端桌面与共享目录".into()));
-                    } else {
-                        let _ = proxy_in.send_event(ViewerEvent::Toast(format!(
-                            "上传失败: {}",
-                            error.unwrap_or_else(|| "未知错误".into())
-                        )));
-                    }
+                msg @ (ControlMsg::FileData { .. } | ControlMsg::FilePushAck { .. }) => {
+                    let _ = reply_tx.try_send(msg);
                 }
                 _ => {}
             }
@@ -6074,7 +6655,16 @@ async fn quic_client_loop(
     // Receive incoming video frames on Tokio and hand off to a dedicated OS decode thread (`uulite-vdec`)
     // so COM/Media Foundation/D3D11VA stays pinned to a single MTA OS thread and NEVER blocks Tokio
     // network reads, QUIC MAX_STREAM_DATA replenishment, or mouse/audio datagrams.
-    let mut video_rx = conn.accept_uni().await?;
+    let mut video_rx = match conn.accept_uni().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            stop_viewer_io(&stop_tx, &active_conn, writer_handle, bulk_handle).await;
+            if let Some(reason) = viewer_session_end_reason(&conn, &mid_session_reject, &first_frame_timed_out) {
+                return Err(reason);
+            }
+            return Err(err.into());
+        }
+    };
 
     // Dedicated stats/title updater task (kept separate from `read_frame` so framing is never cancelled mid-packet!).
     let stat_rx_frames = Arc::new(AtomicU32::new(0));
@@ -6117,7 +6707,6 @@ async fn quic_client_loop(
         let tel_st = latest_host_tel.clone();
         let link_st = link_label.to_string();
         let proxy_st = proxy.clone();
-        let host_st = remote_host.clone();
         let mut st_stop = stop_rx.clone();
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(1));
@@ -6235,7 +6824,6 @@ async fn quic_client_loop(
                         let qs = conn_st.stats();
                         let lost_d = qs.path.lost_packets.saturating_sub(prev_lost);
                         prev_lost = qs.path.lost_packets;
-                        let title = format!("UU Lite 远程 - {}", host_st);
                         if rx > 0 {
                             let fec_r = fec_rec_st.swap(0, Ordering::Relaxed);
                             info!(
@@ -6287,10 +6875,12 @@ async fn quic_client_loop(
                             age_ms,
                             dec_ms,
                             pres_ms,
+                            gap_ms: [0; 2],
+                            local_drops: fec_queue_drops.swap(0, Ordering::Relaxed),
+                            decode_wait_ms: wait_st.swap(0, Ordering::Relaxed) / 1000,
                             elapsed: session_start.elapsed().as_secs(),
                             d3d: d3d_st.load(Ordering::Relaxed),
                         }));
-                        let _ = proxy_st.send_event(ViewerEvent::Status(title));
                     }
                 }
             }
@@ -6308,6 +6898,7 @@ async fn quic_client_loop(
     let dec_stat_us = stat_dec_us.clone();
     let dec_stat_last = stat_last_frame_us.clone();
     let dec_stat_fps = stat_decoded_fps.clone();
+    let dec_first_frame = first_frame_decoded;
     let vdec_handle = std::thread::Builder::new()
         .name("uulite-vdec".into())
         .spawn(move || -> Result<()> {
@@ -6326,6 +6917,7 @@ async fn quic_client_loop(
                 None
             };
             let mut work_slot = FrameSlot::new();
+            let mut published_first_frame = false;
 
             while let Some(pkt) = vdec_rx.blocking_recv() {
                 // Send FrameAck right as decode starts so host RTT overlaps with hardware decode
@@ -6379,6 +6971,7 @@ async fn quic_client_loop(
                                 work_slot.fmt = FrameFormat::GpuNv12(gpu_frame);
                                 {
                                     let mut guard = dec_fb.lock().unwrap();
+                                    work_slot.epoch = epoch;
                                     std::mem::swap(&mut *guard, &mut work_slot);
                                 }
                                 true
@@ -6398,6 +6991,7 @@ async fn quic_client_loop(
                                 };
                                 {
                                     let mut guard = dec_fb.lock().unwrap();
+                                    work_slot.epoch = epoch;
                                     std::mem::swap(&mut *guard, &mut work_slot);
                                 }
                                 true
@@ -6420,6 +7014,7 @@ async fn quic_client_loop(
                                 };
                                 {
                                     let mut guard = dec_fb.lock().unwrap();
+                                    work_slot.epoch = epoch;
                                     std::mem::swap(&mut *guard, &mut work_slot);
                                 }
                                 true
@@ -6435,6 +7030,7 @@ async fn quic_client_loop(
                     };
                     {
                         let mut guard = dec_fb.lock().unwrap();
+                        work_slot.epoch = epoch;
                         std::mem::swap(&mut *guard, &mut work_slot);
                     }
                     true
@@ -6443,6 +7039,10 @@ async fn quic_client_loop(
                 };
 
                 if updated {
+                    if !published_first_frame {
+                        published_first_frame = true;
+                        dec_first_frame.store(true, Ordering::Release);
+                    }
                     dec_stat_us.fetch_add(t_dec.elapsed().as_micros() as u64, Ordering::Relaxed);
                     dec_stat_last.store(now_us(), Ordering::Relaxed);
                     dec_dirty.store(true, Ordering::Release);
@@ -6485,12 +7085,13 @@ async fn quic_client_loop(
     fec_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut fec_dg_open = true;
 
-    let loop_res: Result<()> = loop {
+    let loop_res: Result<()> = 'video: loop {
         let cur_rtt = rtt_ms.load(Ordering::Relaxed);
         if cur_rtt != RTT_UNMEASURED && cur_rtt > 0 {
             fec.set_rtt_hint(cur_rtt);
         }
         let fec_out = tokio::select! {
+            reason = conn.closed() => break Err(reason.into()),
             rel = rel_video_rx.recv() => {
                 match rel {
                     Some(Ok(p)) => fec.on_reliable_frame(p, Instant::now()),
@@ -6532,46 +7133,27 @@ async fn quic_client_loop(
             }
             stat_bytes_window.fetch_add(pkt.data.len() as u64, Ordering::Relaxed);
             stat_bytes_total.fetch_add(pkt.data.len() as u64, Ordering::Relaxed);
-            if vdec_tx.send(pkt).await.is_err() {
-                break;
+            let wait_start = Instant::now();
+            tokio::select! {
+                sent = vdec_tx.send(pkt) => {
+                    if sent.is_err() { break; }
+                }
+                reason = conn.closed() => break 'video Err(reason.into()),
             }
+            decode_wait_us.fetch_max(wait_start.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if vdec_tx.is_closed() {
             break Err(anyhow::anyhow!("video decoder thread exited"));
         }
     };
     drop(vdec_tx);
-    let _ = stop_tx.send(true);
-    if let Ok(mut slot) = active_conn.lock() {
-        *slot = None;
-    }
-    let mut wh = writer_handle;
-    if tokio::time::timeout(Duration::from_millis(400), &mut wh)
-        .await
-        .is_err()
-    {
-        wh.abort();
-    }
-    let mut bh = bulk_handle;
-    if tokio::time::timeout(Duration::from_millis(400), &mut bh)
-        .await
-        .is_err()
-    {
-        bh.abort();
-    }
+    stop_viewer_io(&stop_tx, &active_conn, writer_handle, bulk_handle).await;
     let dec_join = tokio::task::spawn_blocking(move || vdec_handle.join()).await;
     if let Ok(Ok(Err(e))) = dec_join {
         return Err(e);
     }
-    if let Ok(mut g) = mid_session_reject.lock() {
-        if let Some(reason) = g.take() {
-            bail!("host rejected session: {reason}");
-        }
-    }
-    if let Some(quinn::ConnectionError::ApplicationClosed(app)) = conn.close_reason() {
-        if app.error_code == 4u32.into() || app.reason.as_ref() == b"host_disconnected" {
-            bail!("host rejected session: HOST_DISCONNECTED|被控端已主动断开远程连接");
-        }
+    if let Some(reason) = viewer_session_end_reason(&conn, &mid_session_reject, &first_frame_timed_out) {
+        return Err(reason);
     }
     if let Err(e) = loop_res {
         if let Some(reason) = conn.close_reason() {
@@ -6580,6 +7162,61 @@ async fn quic_client_loop(
         return Err(e);
     }
     Ok(())
+}
+
+async fn stop_viewer_io(
+    stop: &tokio::sync::watch::Sender<bool>,
+    active: &Mutex<Option<quinn::Connection>>,
+    mut writer: tokio::task::JoinHandle<()>,
+    mut bulk: tokio::task::JoinHandle<()>,
+) {
+    let _ = stop.send(true);
+    if let Ok(mut slot) = active.lock() {
+        *slot = None;
+    }
+    let (w, b) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(400), &mut writer),
+        tokio::time::timeout(Duration::from_millis(400), &mut bulk),
+    );
+    if w.is_err() {
+        writer.abort();
+    }
+    if b.is_err() {
+        bulk.abort();
+    }
+}
+
+fn viewer_session_end_reason(
+    conn: &quinn::Connection,
+    rejected: &Mutex<Option<String>>,
+    first_frame_timed_out: &AtomicBool,
+) -> Option<anyhow::Error> {
+    if let Ok(mut rejected) = rejected.lock() {
+        if let Some(reason) = rejected.take() {
+            return Some(anyhow::anyhow!("host rejected session: {reason}"));
+        }
+    }
+    if let Some(quinn::ConnectionError::ApplicationClosed(app)) = conn.close_reason() {
+        if app.error_code == 4u32.into() || app.reason.as_ref() == b"host_disconnected" {
+            return Some(anyhow::anyhow!("host rejected session: HOST_DISCONNECTED|被控端已主动断开远程连接"));
+        }
+    }
+    first_frame_timed_out.load(Ordering::Acquire).then(|| anyhow::anyhow!(FIRST_FRAME_TIMEOUT_TAG))
+}
+
+fn confirmed_monitor_changed(before: &[DisplayInfo], before_index: u32, after: &[DisplayInfo], after_index: u32) -> bool {
+    let old = before.iter().find(|display| display.index == before_index);
+    let new = after.iter().find(|display| display.index == after_index);
+    match (old, new) {
+        (Some(old), Some(new)) if !old.name.is_empty() && !new.name.is_empty() => old.name != new.name,
+        (Some(_), Some(_)) => before_index != after_index,
+        // An empty/intermittent update does not confirm which display is active.
+        _ => false,
+    }
+}
+
+fn first_frame_deadline_satisfied(epoch: u64, presented: u64, decoded: bool, minimized: bool) -> bool {
+    presented == epoch || (decoded && minimized)
 }
 
 /// Returns `true` only when the viewer's QUIC session is genuinely stalled:
@@ -6601,6 +7238,73 @@ fn should_watchdog_stall_reconnect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_race_survives_one_error_and_cancels_hung_route() {
+        let winner = first_connected(async { bail!("unavailable") }, async { Ok(2) }).await.unwrap();
+        assert_eq!(winner, 2);
+        let winner = first_connected(async { Ok(1) }, async { bail!("unavailable") }).await.unwrap();
+        assert_eq!(winner, 1);
+        let raced = first_connected(std::future::pending(), async { Ok(3) });
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), raced).await.unwrap().unwrap(), 3);
+        let err = first_connected::<()>(async { bail!("a") }, async { bail!("b") }).await.unwrap_err();
+        assert_eq!(err.to_string(), "a; b");
+    }
+
+    #[tokio::test]
+    async fn overlay_gives_a_faster_native_route_time_to_finish() {
+        let measure = |v: (&str, u64)| std::future::ready(v.1);
+        let better = |native: &u64, overlay: &u64| native < overlay;
+        let native = async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            Ok(("native", 86))
+        };
+        let winner = prefer_native_route(native, async { Ok(("overlay", 95)) },
+            Duration::from_millis(180), measure, better).await.unwrap();
+        assert_eq!(winner.0, "native");
+    }
+
+    #[tokio::test]
+    async fn much_slower_native_does_not_displace_overlay() {
+        let measure = |v: (&str, u64)| std::future::ready(v.1);
+        let better = |native: &u64, overlay: &u64| native < overlay;
+        let native = async {
+            tokio::task::yield_now().await;
+            Ok(("native", 150))
+        };
+        let winner = prefer_native_route(native, async { Ok(("overlay", 95)) },
+            Duration::from_millis(150), measure, better).await.unwrap();
+        assert_eq!(winner.0, "overlay");
+    }
+
+    #[tokio::test]
+    async fn route_grace_is_bounded_and_native_success_does_not_wait_for_overlay() {
+        use std::sync::atomic::AtomicBool;
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); }
+        }
+        let measure = |v: (&str, u64)| std::future::ready(v.1);
+        let better = |native: &u64, overlay: &u64| native < overlay;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let drop_check = CancelOnDrop(cancelled.clone());
+        let stalled_native = async move {
+            let _check = drop_check;
+            std::future::pending::<Result<(&str, u64)>>().await
+        };
+        let winner = tokio::time::timeout(Duration::from_secs(1), prefer_native_route(
+            stalled_native, async { Ok(("overlay", 95)) }, Duration::from_millis(30), measure, better
+        )).await.unwrap().unwrap();
+        assert_eq!(winner.0, "overlay");
+        assert!(cancelled.load(Ordering::Relaxed));
+        let winner = tokio::time::timeout(Duration::from_secs(1), prefer_native_route(
+            async { Ok(("native", 5)) }, std::future::pending(), Duration::from_millis(480), measure, better
+        )).await.unwrap().unwrap();
+        assert_eq!(winner.0, "native");
+        let winner = prefer_native_route(async { bail!("native unavailable") },
+            async { Ok(("overlay", 95)) }, Duration::from_millis(480), measure, better).await.unwrap();
+        assert_eq!(winner.0, "overlay");
+    }
 
     #[test]
     fn test_map_window_pos_to_norm_letterbox() {
@@ -6642,6 +7346,54 @@ mod tests {
         assert_eq!(keycode_to_vk_scan(KeyCode::PrintScreen), Some((0x2C, 0xE037)));
         assert_eq!(keycode_to_vk_scan(KeyCode::ContextMenu), Some((0x5D, 0xE05D)));
         assert_eq!(keycode_to_vk_scan(KeyCode::Pause), Some((0x13, 0)));
+    }
+
+    #[test]
+    fn test_viewer_role_decodes_explicit_control_watch_and_legacy_fallback() {
+        assert_eq!(decode_viewer_view_only(0), None);
+        assert_eq!(decode_viewer_view_only(1), Some(false));
+        assert_eq!(decode_viewer_view_only(2), Some(true));
+        assert_eq!(decode_viewer_view_only(3), None);
+    }
+
+    #[test]
+    fn test_confirmed_monitor_change_ignores_same_display_and_unconfirmed_list() {
+        let d1 = DisplayInfo { name: "Display 1".into(), index: 0, width: 1920, ..DisplayInfo::default() };
+        let d2 = DisplayInfo { name: "Display 2".into(), index: 1, width: 2560, ..DisplayInfo::default() };
+        let before = [d1.clone(), d2.clone()];
+        assert!(confirmed_monitor_changed(&before, 0, &before, 1));
+        let resized = [DisplayInfo { width: 2560, index: 1, ..d1 }];
+        assert!(!confirmed_monitor_changed(&before, 0, &resized, 1));
+        assert!(!confirmed_monitor_changed(&before, 0, &[], 1));
+        let replaced = [DisplayInfo { index: 0, ..d2 }];
+        assert!(confirmed_monitor_changed(&before, 0, &replaced, 0));
+    }
+
+    #[test]
+    fn test_first_frame_deadline_is_per_session_and_tolerates_minimized_rendering() {
+        assert!(!first_frame_deadline_satisfied(2, 1, false, false));
+        assert!(!first_frame_deadline_satisfied(2, 1, true, false));
+        assert!(!first_frame_deadline_satisfied(2, 1, false, true));
+        assert!(first_frame_deadline_satisfied(2, 1, true, true));
+        assert!(first_frame_deadline_satisfied(2, 2, true, false));
+    }
+
+    #[test]
+    fn test_fullscreen_connection_hud_keeps_cancel_visible() {
+        let collapsed = HudLayout {
+            fullscreen: true,
+            fs_hidden: true,
+            menu_open: false,
+            files_open: false,
+            view_only: false,
+            toast_open: false,
+            connection_open: false,
+            alert_open: false,
+        };
+        assert_eq!(collapsed.logical_height(), CHROME_FS_TRIGGER_H);
+        assert_eq!(HudLayout { toast_open: true, ..collapsed }.logical_height(), CHROME_FS_TRIGGER_H);
+        assert_eq!(HudLayout { connection_open: true, ..collapsed }.logical_height(), CHROME_VIEW_BANNER_H);
+        assert_eq!(HudLayout { alert_open: true, ..collapsed }.logical_height(), CHROME_ALERT_H);
     }
 
     #[test]
@@ -6727,12 +7479,24 @@ mod tests {
     }
 
     #[test]
+    fn test_explicit_viewer_phase_matches_dashboard() {
+        for phase in [ViewerPhase::Connecting, ViewerPhase::WaitingForFrame, ViewerPhase::Reconnecting] {
+            assert_eq!(ViewerPhase::dashboard_state(phase as usize), Some("connecting"));
+        }
+        assert_eq!(ViewerPhase::dashboard_state(ViewerPhase::Connected as usize), Some("connected"));
+        assert_eq!(ViewerPhase::dashboard_state(ViewerPhase::Failed as usize), Some("failed"));
+        assert_eq!(ViewerPhase::dashboard_state(0), None);
+    }
+
+    #[test]
     fn test_classify_viewer_title_state() {
         assert_eq!(
             classify_viewer_title_state("UU Lite 远程 - 正在连接 DEMO-PC..."),
             "connecting"
         );
         assert_eq!(classify_viewer_title_state("UU Lite 远程"), "connecting");
+        assert_eq!(classify_viewer_title_state("UU Lite 远程 - 正在优化重连…"), "connecting");
+        assert_eq!(classify_viewer_title_state("UU Lite 远程 - 正在等待桌面画面 DEMO-PC"), "connecting");
         assert_eq!(
             classify_viewer_title_state("UU Lite 远程 - 无法连接到 DEMO-PC"),
             "failed"

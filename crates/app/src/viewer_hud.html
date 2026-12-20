@@ -53,14 +53,14 @@
   .peer-chip {
     height: 36px; display: inline-flex; align-items: center; gap: 6px;
     font-size: 12.5px; font-weight: 600; color: #18202C;
-    padding-right: 4px; max-width: 196px; flex: none;
+    padding-right: 4px; min-width: 45px; max-width: 196px; flex: 0 1 auto;
   }
   .brand-mini {
     width: 21px; height: 21px; flex: none; display: block; object-fit: contain;
     filter: drop-shadow(0 1px 2px rgba(15, 23, 42, 0.16));
   }
   .peer-chip .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; letter-spacing: -0.1px; }
-  .peer-chip .sh { color: #8C96A8; display: grid; place-items: center; }
+  .peer-chip .sh { color: #8C96A8; display: grid; place-items: center; flex: none; }
   .peer-chip .sh.priv-on { color: #16A34A; }
   .priv-pill {
     font-size: 10px; font-weight: 600;
@@ -118,6 +118,21 @@
     background: rgba(50, 114, 250, 0.11); color: #3272FA;
   }
 
+  .monitor-picker {
+    display: none; position: relative; flex: none;
+    align-items: center; margin: 0 0 4px 2px; height: 27px;
+  }
+  .monitor-picker > .ic {
+    position: absolute; left: 8px; color: #6B778C; pointer-events: none;
+  }
+  .monitor-picker > select {
+    appearance: auto; width: 134px; height: 100%; padding: 0 5px 0 25px;
+    color: #273244; background: #FFF; border: 1px solid #D5DCEA; border-radius: 7px;
+    font: 500 12px/1 "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    cursor: pointer;
+  }
+  .monitor-picker > select:disabled { opacity: 1; cursor: default; }
+
   .plus-btn {
     width: 24px; height: 24px; margin: 0 0 6px 3px;
     border: 0; border-radius: 6px;
@@ -147,6 +162,8 @@
   .sig-bars i:nth-child(2) { height: 6px; }
   .sig-bars i:nth-child(3) { height: 8.5px; }
   .sig-bars i:nth-child(4) { height: 10.5px; }
+  .sig-bars.unknown i { background: #9CA8BB; }
+  .sig-bars.unknown i:not(:first-child) { opacity: 0.48; }
   .sig-bars.warn i { background: #F59E0B; }
   .sig-bars.warn i:nth-child(4) { opacity: 0.28; }
   .sig-bars.bad i { background: #EF4444; }
@@ -180,9 +197,33 @@
   .tbtn.win.close:hover { background: #E81123; color: #FFFFFF; }
   .tbtn.win.close:active { background: #F1707A; color: #FFFFFF; }
   .vsep { width: 1px; height: 14px; background: #CFD7E4; margin: 0 4px; flex: none; }
+  .tbtn:focus-visible, .tab-mon:focus-visible, .monitor-picker select:focus-visible,
+  .alert-btn:focus-visible, .connect-cancel:focus-visible {
+    outline: 2px solid #3272FA; outline-offset: -2px;
+  }
+
+  /* Keep the window commands and an actual drag area visible, even on a 720px client. */
+  .bar.has-extra-displays .mon-tabs { display: none; }
+  .bar.has-extra-displays .monitor-picker { display: inline-flex; }
+  @media (max-width: 1120px) {
+    .bar.has-three-displays .mon-tabs { display: none; }
+    .bar.has-three-displays .monitor-picker { display: inline-flex; }
+  }
+  @media (max-width: 1020px) {
+    .bar.has-two-displays .mon-tabs { display: none; }
+    .bar.has-two-displays .monitor-picker { display: inline-flex; }
+  }
+  @media (max-width: 900px) {
+    .bar .mon-tabs { display: none; }
+    .bar .monitor-picker { display: inline-flex; }
+    .bar .peer-chip { max-width: 154px; }
+    .right-tools #btnShotQuick, .right-tools #btnPinTop { display: none; }
+    .tbtn.cc-trigger > span { display: none; }
+  }
 
   /* ==================== 居中提示条（观看模式 / Toast） ==================== */
   .banner-stack {
+    position: relative; z-index: 1;
     width: 100%; display: flex; flex-direction: column; align-items: center;
     gap: 6px; padding-top: 10px; pointer-events: none;
   }
@@ -207,6 +248,30 @@
     max-width: min(86vw, 640px); text-align: center; line-height: 1.45;
     animation: popIn .14s ease-out;
   }
+  .connect-card {
+    pointer-events: auto; display: flex; align-items: center; gap: 10px;
+    width: min(88vw, 470px); padding: 9px 10px 9px 12px;
+    border-radius: 11px; background: #171F2D; color: #F8FAFC;
+    border: 1px solid #3B4B63; box-shadow: 0 5px 16px rgba(0, 0, 0, .28);
+  }
+  .connect-spinner {
+    flex: 0 0 15px; height: 15px; border: 2px solid #405671;
+    border-top-color: #89B5FF; border-radius: 50%;
+    animation: connectSpin .85s linear infinite;
+  }
+  @keyframes connectSpin { to { transform: rotate(360deg); } }
+  .connect-msg {
+    min-width: 0; flex: 1; font-size: 13px; font-weight: 500; line-height: 1.4;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; overflow-wrap: anywhere;
+  }
+  .connect-cancel {
+    flex: none; padding: 0 10px; height: 29px; border-radius: 7px;
+    border: 1px solid #53617A; background: #253145; color: #E4ECFA;
+    font: 500 12px/1 "Microsoft YaHei UI", "Segoe UI", sans-serif; cursor: pointer;
+  }
+  .connect-cancel:hover { background: #33435C; }
+
   .alert-card {
     pointer-events: auto;
     margin-top: 14px;
@@ -239,7 +304,7 @@
     font-size: 12px; color: #94A3B8; line-height: 1.55;
   }
   .alert-actions {
-    display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px;
+    display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 4px;
   }
   .alert-btn {
     height: 31px; padding: 0 14px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.14);
@@ -251,10 +316,9 @@
     background: #3272FA; border-color: #3272FA; color: #FFFFFF;
   }
   .alert-btn.primary:hover { background: #2563EB; }
-  .alert-btn.watch {
-    background: #0D9488; border-color: #0D9488; color: #FFFFFF;
+  @media (prefers-reduced-motion: reduce) {
+    .connect-spinner, .toast-pill, .alert-card { animation: none; }
   }
-  .alert-btn.watch:hover { background: #0F766E; }
 
   /* ==================== 现代分页式控制中心浮层 ==================== */
   .menu-backdrop {
@@ -530,12 +594,19 @@
       </button>
     </div>
 
+    <label class="monitor-picker">
+      <svg class="ic" aria-hidden="true"><use href="#i-monitor"/></svg>
+      <select id="monPicker" aria-label="切换显示屏" disabled>
+        <option value="0">显示屏 1</option>
+      </select>
+    </label>
+
     <button class="plus-btn" id="btnNewTab" title="打开主界面连接其他设备">
       <svg class="ic"><use href="#i-plus"/></svg>
     </button>
 
     <div class="live-meta" id="liveMeta" title="点击切换性能悬浮窗（极简 / 专业详表 / 关闭）">
-      <span class="sig-bars" id="sigBars"><i></i><i></i><i></i><i></i></span>
+      <span class="sig-bars unknown" id="sigBars"><i></i><i></i><i></i><i></i></span>
       <span id="timerTxt">00:00:00</span>
       <i class="pro-dot-mini"></i>
     </div>
@@ -555,7 +626,7 @@
       <button class="tbtn" id="btnPinTop" title="窗口置顶（小窗监控）">
         <svg class="ic"><use href="#i-pin"/></svg>
       </button>
-      <button class="tbtn cc-trigger" id="btnCC" title="控制中心">
+      <button class="tbtn cc-trigger" id="btnCC" title="控制中心" aria-label="控制中心">
         <svg class="ic"><use href="#i-sliders"/></svg>
         <span>控制中心</span>
       </button>
@@ -570,14 +641,19 @@
   <div class="banner-stack" id="bannerStack">
     <div class="view-banner hidden" id="viewBanner">当前为观看模式，按 Alt + Shift + V 切换</div>
     <div class="toast-pill hidden" id="toastPill"></div>
+    <div class="connect-card hidden" id="connectCard">
+      <i class="connect-spinner" aria-hidden="true"></i>
+      <div class="connect-msg" id="connectMsg" role="status"></div>
+      <button class="connect-cancel" id="btnConnectCancel">取消连接</button>
+    </div>
     <div class="alert-card hidden" id="alertCard">
       <div class="alert-hd"><i class="alert-dot"></i><span id="alertTitle">连接被拒绝</span></div>
       <div class="alert-reason" id="alertDetail"></div>
       <div class="alert-hint" id="alertHint"></div>
       <div class="alert-actions">
         <button class="alert-btn" id="btnAlertClose">关闭窗口</button>
-        <button class="alert-btn watch hidden" id="btnAlertWatch">改为观看模式加入</button>
         <button class="alert-btn primary" id="btnAlertRetry">重新连接</button>
+        <button class="alert-btn hidden" id="btnAlertWatch">改为观看模式加入</button>
       </div>
     </div>
   </div>
@@ -600,6 +676,7 @@
           <button class="cc-tab active" data-tab="video">画质屏幕</button>
           <button class="cc-tab" data-tab="input">操控防黑屏</button>
           <button class="cc-tab" data-tab="sys">快捷电源</button>
+          <button class="cc-tab" data-tab="diag" type="button" id="diagTab">会话诊断</button>
         </div>
       </div>
 
@@ -729,6 +806,14 @@
             <button class="cc-btn danger-soft" id="optShutdown">关闭主机</button>
           </div>
         </div>
+        <div class="cc-pane" data-pane="diag">
+          <div class="cc-hd"><span id="diagTitle">本次连接 · 对端指标 / 本机实测</span></div>
+          <pre id="diagLines" style="margin:0 0 10px;white-space:pre-wrap;line-height:1.65;font:inherit;font-variant-numeric:tabular-nums">等会话收到数据…</pre>
+          <div class="cc-row" style="gap:8px">
+            <button class="cc-btn" id="saveDiag" type="button" disabled>保存诊断到本机</button>
+            <small id="diagSaved" role="status"></small>
+          </div>
+        </div>
       </div>
 
       <div class="cc-foot">
@@ -747,10 +832,11 @@
         <h3>文件传输</h3>
         <button class="ft-primary" id="ftUpload">上传文件</button>
         <button class="ft-ghost" id="ftRefresh">刷新</button>
+        <button class="ft-ghost" id="ftCancel" title="停止当前传输并清空队列，重新选择同一文件可续传">停止传输</button>
         <button class="ft-ghost" id="ftClose">关闭</button>
       </div>
       <div class="ft-tip">
-        <span>支持将本地文件直接拖拽到远控画面上传</span>
+        <span>拖到远端桌面、资源管理器或 QQ 输入框，两端需升级</span>
         <span>QUIC 加密通道</span>
       </div>
       <div class="ft-path">
@@ -805,10 +891,55 @@ function fmtSize(b) {
 document.querySelectorAll("#ccTabs .cc-tab").forEach(btn => {
   btn.onclick = () => {
     const t = btn.dataset.tab;
+    if (t === "diag") sendIpc("diag_refresh");
     document.querySelectorAll("#ccTabs .cc-tab").forEach(x => x.classList.toggle("active", x === btn));
     document.querySelectorAll(".cc-pane").forEach(p => p.classList.toggle("active", p.dataset.pane === t));
   };
 });
+
+const diagSave = document.getElementById("saveDiag");
+const diagText = document.getElementById("diagLines");
+const diagStatus = document.getElementById("diagSaved");
+const diagEnglish = "__UULITE_LANG__" === "en";
+if (diagEnglish) {
+  document.getElementById("diagTab").textContent = "Diagnostics";
+  document.getElementById("diagTitle").textContent = "This session · Peer metrics / Local measurements";
+  diagText.textContent = "Waiting for session data…";
+  diagSave.textContent = "Save locally";
+}
+const dm = (v, unit=" ms") => Number.isFinite(v) ? v.toFixed(1) + unit : "—";
+window.__sessionDiag = function(rows) {
+  const d = Array.isArray(rows) && rows.length ? rows[rows.length-1] : null;
+  diagSave.disabled = !d;
+  if (!d) return;
+  const sent = Number.isFinite(d.peer_capture_fps) || Number.isFinite(d.peer_encode_ms);
+  const peer = sent
+    ? (diagEnglish ? "Peer: capture / encode " : "对端：采集 / 编码 ") + dm(d.peer_capture_ms) + " / " + dm(d.peer_encode_ms) + " · " + dm(d.peer_capture_fps, " fps")
+    : (diagEnglish ? "Peer: no recent metrics (no access to raw logs)" : "对端：未收到近期指标，不读取原始日志");
+  const local = (diagEnglish ? "Local: RTT / jitter " : "本机：往返 / 抖动 ") + dm(d.local_rtt_ms) + " / " + dm(d.local_jitter_ms);
+  const render = (diagEnglish ? "Decode / render " : "解码 / 渲染 ") + dm(d.local_decode_ms) + " / " + dm(d.local_render_ms) + " · " + d.local_fps + " fps";
+  const history = (diagEnglish ? "Samples: " : "已记录样本：") + rows.length + " / 45";
+  diagText.textContent = [peer, local, render, history].join("\n");
+};
+diagSave.onclick = () => {
+  diagStatus.textContent = diagEnglish ? "Saving…" : "正在保存…";
+  sendIpc("diag_save_local");
+};
+window.__sessionDiagSaved = (ok) => {
+  diagStatus.textContent = ok ? (diagEnglish ? "Saved in UULite/diagnostics" : "已保存到本机 UULite/diagnostics") : (diagEnglish ? "Save failed" : "保存失败");
+};
+
+function connectionStatusVisible() {
+  return !document.getElementById("connectCard").classList.contains("hidden")
+    || !document.getElementById("alertCard").classList.contains("hidden");
+}
+
+function syncChromeVisibility() {
+  const fsHidden = Boolean(st.fullscreen && st.fs_hidden && !st.menu_open
+    && !st.files_open && !connectionStatusVisible());
+  document.getElementById("fsBar").classList.toggle("hidden", !fsHidden);
+  document.getElementById("mainBar").classList.toggle("hidden", fsHidden);
+}
 
 function syncUi() {
   document.getElementById("hostName").textContent = st.host || "连接中...";
@@ -820,12 +951,11 @@ function syncUi() {
   document.getElementById("privBadge").classList.toggle("hidden", !st.privacy);
 
   const sig = document.getElementById("sigBars");
-  sig.className = "sig-bars" + (st.rtt > 120 ? " bad" : (st.rtt > 65 ? " warn" : ""));
+  const rtt = Number(st.rtt);
+  sig.className = "sig-bars" + (!Number.isFinite(rtt) || rtt < 0 ? " unknown" : (rtt > 120 ? " bad" : (rtt > 65 ? " warn" : "")));
   document.getElementById("liveMeta").classList.toggle("pro-on", st.stats_mode === 2);
 
-  const fsHidden = Boolean(st.fullscreen && st.fs_hidden && !st.menu_open && !st.files_open);
-  document.getElementById("fsBar").classList.toggle("hidden", !fsHidden);
-  document.getElementById("mainBar").classList.toggle("hidden", fsHidden);
+  syncChromeVisibility();
 
   document.getElementById("btnCC").classList.toggle("on", Boolean(st.menu_open));
   document.getElementById("btnFilesQuick").classList.toggle("on", Boolean(st.files_open));
@@ -907,51 +1037,115 @@ window.__updateHud = function(next) {
   syncUi();
 };
 
-window.__updateDisplays = function(payload) {
-  monDisplays = (payload && payload.displays) || [];
-  activeMonIdx = Number((payload && payload.active_index) || 0);
-  const box = document.getElementById("monTabs");
-  if (!monDisplays.length) return;
-  box.innerHTML = "";
-  monDisplays.forEach((d, i) => {
-    const btn = document.createElement("button");
-    btn.className = "tab-mon" + (i === activeMonIdx ? " active" : "");
-    btn.title = `${d.name || ("显示器 " + (i + 1))} (${d.width}×${d.height}${d.adapter ? " · " + d.adapter : ""})`;
-    btn.innerHTML = `<svg class="ic"><use href="#i-monitor"/></svg><span>显示屏 ${i + 1}</span>${d.is_virtual ? '<span class="vtag">虚拟</span>' : ''}`;
-    btn.onclick = () => {
-      activeMonIdx = i;
-      window.__updateDisplays({ displays: monDisplays, active_index: i });
-      sendIpc("select_monitor", String(i));
-    };
-    box.appendChild(btn);
+const monPicker = document.getElementById("monPicker");
+const monTabs = document.getElementById("monTabs");
+
+function syncMonitorSelection() {
+  monPicker.value = String(activeMonIdx);
+  monTabs.querySelectorAll(".tab-mon").forEach((btn, i) => {
+    const active = i === activeMonIdx;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
   });
+}
+
+function selectMonitor(index) {
+  if (!Number.isInteger(index) || index < 0 || index >= monDisplays.length || index === activeMonIdx) return;
+  activeMonIdx = index;
+  syncMonitorSelection();
+  sendIpc("select_monitor", String(index));
+}
+monPicker.onchange = () => selectMonitor(Number(monPicker.value));
+
+window.__updateDisplays = function(payload) {
+  const displays = Array.isArray(payload?.displays) ? payload.displays : [];
+  if (!displays.length) return;
+  monDisplays = displays;
+  const next = Number(payload.active_index ?? 0);
+  activeMonIdx = Number.isInteger(next) && next >= 0 && next < displays.length ? next : 0;
+  const bar = document.getElementById("mainBar");
+  bar.classList.toggle("has-two-displays", displays.length === 2);
+  bar.classList.toggle("has-three-displays", displays.length === 3);
+  bar.classList.toggle("has-extra-displays", displays.length > 3);
+  monTabs.replaceChildren();
+  monPicker.replaceChildren();
+  monPicker.disabled = displays.length < 2;
+
+  displays.forEach((d, i) => {
+    const label = HUD_LANG === "en" ? `Display ${i + 1}` : `显示屏 ${i + 1}`;
+    const virtualLabel = HUD_LANG === "en" ? "Virtual" : "虚拟";
+    const title = `${d.name || label} (${d.width}×${d.height}${d.adapter ? " · " + d.adapter : ""})`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tab-mon";
+    btn.title = title;
+    btn.innerHTML = '<svg class="ic" aria-hidden="true"><use href="#i-monitor"/></svg><span></span>';
+    btn.lastElementChild.textContent = label;
+    if (d.is_virtual) {
+      const tag = document.createElement("span");
+      tag.className = "vtag";
+      tag.textContent = virtualLabel;
+      btn.appendChild(tag);
+    }
+    btn.onclick = () => selectMonitor(i);
+    monTabs.appendChild(btn);
+    const option = new Option(d.is_virtual ? `${label} · ${virtualLabel}` : label, String(i));
+    option.title = title;
+    monPicker.add(option);
+  });
+  syncMonitorSelection();
 };
 
 window.__showToast = function(msg, sticky) {
   const el = document.getElementById("toastPill");
-  el.textContent = msg || "";
-  el.classList.toggle("hidden", !msg);
+  const card = document.getElementById("connectCard");
+  const connectMsg = document.getElementById("connectMsg");
+  // Ordinary controls (e.g. monitor or audio changes) do not dismiss the pending connection.
+  if (msg && !sticky && connectionStatusVisible()) return;
   if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+  card.classList.toggle("hidden", !msg || !sticky);
+  el.classList.toggle("hidden", !msg || Boolean(sticky));
+  if (sticky) {
+    connectMsg.textContent = msg || "";
+    connectMsg.title = msg || "";
+    el.textContent = "";
+  } else {
+    connectMsg.textContent = "";
+    connectMsg.title = "";
+    el.textContent = msg || "";
+  }
   if (msg && !sticky) {
     toastTimer = setTimeout(() => {
       el.classList.add("hidden");
       sendIpc("toast_done", "");
     }, 3200);
   }
+  syncChromeVisibility();
 };
 
 window.__showAlert = function(title, detail, hint, canWatch) {
   const card = document.getElementById("alertCard");
   if (!title) {
     card.classList.add("hidden");
+    syncChromeVisibility();
     return;
   }
+  if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
   document.getElementById("toastPill").classList.add("hidden");
+  document.getElementById("connectCard").classList.add("hidden");
   document.getElementById("alertTitle").textContent = title;
-  document.getElementById("alertDetail").textContent = detail || "";
-  document.getElementById("alertHint").textContent = hint || "";
-  document.getElementById("btnAlertWatch").classList.toggle("hidden", !canWatch);
+  const detailEl = document.getElementById("alertDetail");
+  detailEl.textContent = detail || "";
+  detailEl.classList.toggle("hidden", !detail);
+  const hintEl = document.getElementById("alertHint");
+  hintEl.textContent = hint || "";
+  hintEl.classList.toggle("hidden", !hint);
+  const watch = document.getElementById("btnAlertWatch");
+  watch.classList.toggle("hidden", !canWatch);
+  watch.classList.toggle("primary", Boolean(canWatch));
+  document.getElementById("btnAlertRetry").classList.toggle("primary", !canWatch);
   card.classList.remove("hidden");
+  syncChromeVisibility();
 };
 
 window.__renderFileList = function(payload) {
@@ -1002,7 +1196,9 @@ spacer.addEventListener("dblclick", () => sendIpc("maximize"));
 
 document.getElementById("fsTrigger").addEventListener("mouseenter", () => sendIpc("set_fs_bar", "1"));
 document.getElementById("mainBar").addEventListener("mouseleave", () => {
-  if (st.fullscreen && !st.menu_open && !st.files_open) sendIpc("set_fs_bar", "0");
+  if (st.fullscreen && !st.menu_open && !st.files_open && !connectionStatusVisible()) {
+    sendIpc("set_fs_bar", "0");
+  }
 });
 
 document.getElementById("btnNewTab").onclick = () => sendIpc("open_main");
@@ -1031,6 +1227,7 @@ document.getElementById("btnCC").onclick = () => {
 document.getElementById("btnMin").onclick = () => sendIpc("minimize");
 document.getElementById("btnMax").onclick = () => sendIpc("maximize");
 document.getElementById("btnClose").onclick = () => sendIpc("disconnect");
+document.getElementById("btnConnectCancel").onclick = () => sendIpc("disconnect");
 document.getElementById("btnAlertClose").onclick = () => sendIpc("disconnect");
 document.getElementById("btnAlertWatch").onclick = () => sendIpc("retry_view_only");
 document.getElementById("btnAlertRetry").onclick = () => sendIpc("retry_connect");
@@ -1144,6 +1341,7 @@ document.getElementById("btnDisc").onclick = () => sendIpc("disconnect");
 
 // File transfer drawer buttons
 document.getElementById("ftUpload").onclick = () => sendIpc("file_pick_upload");
+document.getElementById("ftCancel").onclick = () => sendIpc("file_cancel");
 document.getElementById("ftRefresh").onclick = () => sendIpc("file_list", ftRelPath);
 document.getElementById("ftUp").onclick = () => {
   const parts = ftRelPath.split("/").filter(Boolean);
@@ -1159,6 +1357,8 @@ const HUD_LANG = "__UULITE_LANG__";
 if (HUD_LANG === "en") {
   const MAP = {
     "控制中心": "Control Center",
+    "显示屏 1": "Display 1",
+    "取消连接": "Cancel Connection",
     "防窥中": "Privacy On",
     "画质预设": "Quality Preset",
     "分辨率": "Resolution",
@@ -1192,6 +1392,10 @@ if (HUD_LANG === "en") {
     "强效": "Strong",
   };
   document.documentElement.lang = "en";
+  monPicker.setAttribute("aria-label", "Switch display");
+  const cc = document.getElementById("btnCC");
+  cc.title = MAP["控制中心"];
+  cc.setAttribute("aria-label", MAP["控制中心"]);
   const walk = (el) => {
     for (const node of el.childNodes) {
       if (node.nodeType === 3) {

@@ -492,10 +492,12 @@ pub async fn run_capture_agent(
     } else {
         Some(client_name.as_str())
     };
+    let ann_overlay = Arc::new(HostAnnotationOverlay::new((0, 0, 1920, 1080)));
     let host_banner = Arc::new(HostControlBanner::spawn(
         init_ctrl,
         &init_watchers,
         stop_flag.clone(),
+        ann_overlay.clone(),
     ));
     let host_banner_in = host_banner.clone();
     // Gate audio/cursor/clipboard threads so `AgentMsg::Ready` is ALWAYS the first frame sent to host.
@@ -509,9 +511,44 @@ pub async fn run_capture_agent(
     let inj_privacy_active = privacy_active.clone();
     let inj_out_tx = out_tx.clone();
     let inj_mon_rect = active_mon_rect.clone();
-    let ann_overlay = Arc::new(HostAnnotationOverlay::new((0, 0, 1920, 1080)));
+    let mut prepared_drop = None;
+    let (drop_tx, drop_rx) = std::sync::mpsc::sync_channel::<(crate::drop_target::Target, String)>(16);
+    let drop_seq = remote_clip_seq_in.clone();
+    let drop_ms = remote_clip_ms_in.clone();
+    std::thread::spawn(move || {
+        attach_input_desktop();
+        while let Ok((target, path)) = drop_rx.recv() {
+            if target.deliver(std::path::Path::new(&path)) {
+                drop_seq.store(clipboard::sequence(), Ordering::Release);
+                drop_ms.store(now_us() / 1000, Ordering::Release);
+            }
+        }
+    });
+    // Serialize clipboard decode off the input thread. A burst of screenshots
+    // must not create an unbounded number of full-sized bitmap allocations.
+    let (image_tx, image_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, Option<usize>)>(2);
+    let remote_clip_seq_in_image = remote_clip_seq_in.clone();
+    let remote_clip_ms_in_image = remote_clip_ms_in.clone();
+    std::thread::spawn(move || {
+        attach_input_desktop();
+        while let Ok((jpeg, focus)) = image_rx.recv() {
+            let written = match focus {
+                Some(hwnd) => crate::drop_target::paste_image(&jpeg, hwnd),
+                None => clipboard::write_image_jpeg(&jpeg).is_ok(),
+            };
+            if written {
+                last_img_clip_in.store(clipboard::bytes_hash(&jpeg), Ordering::Release);
+                remote_clip_seq_in_image.store(clipboard::sequence(), Ordering::Release);
+                remote_clip_ms_in_image.store(now_us() / 1000, Ordering::Release);
+            } else {
+                warn!("capture-agent: clipboard image write failed");
+            }
+        }
+    });
     let ann_inj = ann_overlay.clone();
     let ann_cap = ann_overlay.clone();
+    let banner_inj = Arc::downgrade(&host_banner);
+    let banner_cap = banner_inj.clone();
     let inj_thread = std::thread::spawn(move || {
         attach_input_desktop();
         let mut click_count: u64 = 0;
@@ -644,20 +681,22 @@ pub async fn run_capture_agent(
                         Err(e) => warn!("capture-agent: clipboard write failed: {e}"),
                     }
                 }
-                ControlMsg::ClipboardImage { jpeg } => {
-                    let h = clipboard::bytes_hash(&jpeg);
-                    last_img_clip_in.store(h, Ordering::Relaxed);
-                    match clipboard::write_image_jpeg(&jpeg) {
-                        Ok(()) => {
-                            remote_clip_seq_in.store(clipboard::sequence(), Ordering::Release);
-                            remote_clip_ms_in.store(now_us() / 1000, Ordering::Release);
-                            info!(
-                                "capture-agent: wrote remote clipboard image ({} bytes)",
-                                jpeg.len()
-                            );
-                        }
-                        Err(e) => warn!("capture-agent: clipboard image write failed: {e}"),
+                ControlMsg::PrepareDrop { id, point } if !view_only => {
+                    let rect = inj_mon_rect.lock().ok().map(|r| *r);
+                    prepared_drop = crate::drop_target::Target::capture(point, rect).map(|t| (id, t));
+                }
+                ControlMsg::FinishDrop { id, path } if !view_only => {
+                    if let Some((expected, target)) = prepared_drop.take() {
+                        if id == expected { let _ = drop_tx.try_send((target, path)); }
                     }
+                }
+                ControlMsg::PasteImage { jpeg } if !view_only => {
+                    if image_tx.try_send((jpeg, Some(crate::drop_target::foreground()))).is_err() {
+                        warn!("capture-agent: paste queue full");
+                    }
+                }
+                ControlMsg::ClipboardImage { jpeg } => {
+                    let _ = image_tx.try_send((jpeg, None));
                 }
                 ControlMsg::ClipboardFiles { files } => {
                     match clipboard::stage_clipboard_files(&files) {
@@ -719,6 +758,11 @@ pub async fn run_capture_agent(
                         ann_inj.clear();
                     } else {
                         ann_inj.push_stroke(points, color, width, fade_ms);
+                    }
+                    if let Some(banner) = banner_inj.upgrade() {
+                        if let Some(banner) = banner.as_ref() {
+                            banner.annotations_changed();
+                        }
                     }
                 }
                 ControlMsg::MouseMove { x, y } if !view_only => {
@@ -785,8 +829,11 @@ pub async fn run_capture_agent(
     let gdi_in = pending_force_gdi.clone();
     let codec_in = pending_codec.clone();
     let audio_en_in = audio_enabled.clone();
+    let game_activity = crate::game_budget::Activity::new();
+    let game_input = game_activity.clone();
     let input_task = tokio::spawn(async move {
         while let Ok(msg) = read_frame::<_, ControlMsg>(&mut rd).await {
+            game_input.input(&msg);
             match msg {
                 ControlMsg::FrameAck { seq } => {
                     permit_in.fetch_max(seq, Ordering::Release);
@@ -975,7 +1022,7 @@ pub async fn run_capture_agent(
                 }
                 continue;
             }
-            if let Some(text) = clipboard::read_text() {
+            if let Some(text) = clipboard::read_text().filter(|_| !clipboard::has_bitmap()) {
                 if !text.is_empty() {
                     let h = clipboard::text_hash(&text);
                     if clip_hash.swap(h, Ordering::Relaxed) != h {
@@ -1061,7 +1108,6 @@ pub async fn run_capture_agent(
             pipe.codec(),
             cur_quality_mode,
         );
-        let mut interval = Duration::from_micros(1_000_000 / paced_fps.max(1) as u64);
         let mut vfr_fps_ema: f32 = paced_fps as f32;
         let mut vfr_frames: u32 = 0;
         let mut vfr_gate_waits: u32 = 0;
@@ -1130,7 +1176,7 @@ pub async fn run_capture_agent(
         let mut tel_last_macro: u16 = 0;
         let mut tel_win = Instant::now();
 
-        let mut next_deadline = Instant::now();
+        let mut governor = crate::game_budget::Governor::new(game_activity);
         let mut last_wake_keep = Instant::now();
         let mut last_sent_at = Instant::now();
         let mut gate_waits: u64 = 0;
@@ -1157,12 +1203,11 @@ pub async fn run_capture_agent(
                         pipe.codec(),
                         cur_quality_mode,
                     );
-                    interval = Duration::from_micros(1_000_000 / paced_fps.max(1) as u64);
                     applied_enc_bps = vfr_compensated_bitrate_bps(
                         target_kbps,
                         eff_fps,
                         vfr_fps_ema,
-                        vfr_gate_waits >= 6,
+                        vfr_gate_waits >= 6 || governor.effective(paced_fps) < paced_fps,
                     );
                     pipe.set_bitrate(applied_enc_bps);
                     let rect = pipe.monitor_rect();
@@ -1171,6 +1216,11 @@ pub async fn run_capture_agent(
                     }
                     ann_cap.set_monitor_rect(rect);
                     ann_cap.clear();
+                    if let Some(banner) = banner_cap.upgrade() {
+                        if let Some(banner) = banner.as_ref() {
+                            banner.annotations_changed();
+                        }
+                    }
                     pipe.force_keyframe();
                     // Gently nudge DWM so a completely static secondary monitor delivers frame 0 right away.
                     display::wake_display_gentle();
@@ -1213,7 +1263,6 @@ pub async fn run_capture_agent(
                             pipe.codec(),
                             cur_quality_mode,
                         );
-                        interval = Duration::from_micros(1_000_000 / paced_fps.max(1) as u64);
                         vfr_fps_ema = vfr_fps_ema.min(paced_fps as f32);
                         applied_enc_bps = if pipe.backend() == EncoderBackend::QuickSync {
                             target_kbps.saturating_mul(1000)
@@ -1222,7 +1271,7 @@ pub async fn run_capture_agent(
                                 target_kbps,
                                 eff_fps,
                                 vfr_fps_ema,
-                                vfr_gate_waits >= 6,
+                                vfr_gate_waits >= 6 || governor.effective(paced_fps) < paced_fps,
                             )
                         };
                         pipe.set_bitrate(applied_enc_bps);
@@ -1280,7 +1329,6 @@ pub async fn run_capture_agent(
                     pipe.codec(),
                     cur_quality_mode,
                 );
-                interval = Duration::from_micros(1_000_000 / paced_fps.max(1) as u64);
                 vfr_fps_ema = vfr_fps_ema.min(paced_fps as f32);
                 let desired_enc_bps = if pipe.backend() == EncoderBackend::QuickSync {
                     // Intel QuickSync MFT ignores runtime ICodecAPI changes and requires full
@@ -1292,7 +1340,7 @@ pub async fn run_capture_agent(
                         target_kbps,
                         eff_fps,
                         vfr_fps_ema,
-                        vfr_gate_waits >= 6,
+                        vfr_gate_waits >= 6 || governor.effective(paced_fps) < paced_fps,
                     )
                 };
                 if desired_enc_bps != applied_enc_bps || pkbps > 0 || pfps > 0 {
@@ -1352,7 +1400,7 @@ pub async fn run_capture_agent(
                     is_dxgi: pipe.is_dxgi(),
                     privacy_active: privacy_active_bg.load(Ordering::Acquire),
                     quality_mode: cur_quality_mode,
-                    target_fps: eff_fps,
+                    target_fps: governor.effective(eff_fps),
                     target_kbps,
                     audio_kbps,
                     black_screen_guard: pipe.black_screen_guard(),
@@ -1381,7 +1429,7 @@ pub async fn run_capture_agent(
                     vfr_fps_ema = (vfr_fps_ema * 0.78 + inst_fps * 0.22).max(20.0);
                 }
                 if pipe.backend() != EncoderBackend::QuickSync {
-                    let net_gated = vfr_gate_waits >= 6;
+                    let net_gated = vfr_gate_waits >= 6 || governor.effective(paced_fps) < paced_fps;
                     let desired_enc_bps =
                         vfr_compensated_bitrate_bps(target_kbps, eff_fps, vfr_fps_ema, net_gated);
                     if desired_enc_bps.abs_diff(applied_enc_bps)
@@ -1542,24 +1590,7 @@ pub async fn run_capture_agent(
                     }
                 }
             }
-            next_deadline += interval;
-            let now = Instant::now();
-            if now > next_deadline + interval {
-                // Always pace at least one full interval from capture start so post-idle bursts never overshoot FPS.
-                next_deadline = t0 + interval;
-            }
-            while Instant::now() + Duration::from_millis(2) < next_deadline {
-                if stop_bg.load(Ordering::Relaxed) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            while Instant::now() < next_deadline {
-                if stop_bg.load(Ordering::Relaxed) {
-                    break;
-                }
-                std::thread::yield_now();
-            }
+            governor.pace(t0, paced_fps);
         }
     });
 

@@ -1,0 +1,231 @@
+--- a/easytier/src/connector/udp_hole_punch/common.rs
++++ b/easytier/src/connector/udp_hole_punch/common.rs
+@@ -237,11 +237,21 @@
+         self.tasks.lock().unwrap().spawn(
+             async move {
+                 defer!(socket_map.remove(&local_addr););
+-                let mut buf = [0u8; UDP_TUNNEL_HEADER_SIZE + HOLE_PUNCH_PACKET_BODY_LEN as usize];
++                // The STUN binding exchange used this same socket. A late response
++                // can be larger than a punch packet. Keep the strict size check below.
++                let mut buf = [0u8; 2048];
+                 tracing::trace!(?local_addr, "udp socket added");
+                 loop {
+-                    let Ok((len, addr)) = socket.recv_from(&mut buf).await else {
+-                        break;
++                    let (len, addr) = match socket.recv_from(&mut buf).await {
++                        Ok(packet) => packet,
++                        // Winsock discards the truncated datagram. The next one
++                        // can still be the punch response we were waiting for.
++                        #[cfg(windows)]
++                        Err(e) if e.raw_os_error() == Some(10040) => continue, // WSAEMSGSIZE
++                        Err(e) => {
++                            tracing::debug!(?local_addr, ?e, "udp punch receive failed");
++                            break;
++                        }
+                     };
+ 
+                     tracing::debug!(?len, ?addr, "got raw packet");
+@@ -250,7 +260,7 @@
+                         continue;
+                     }
+ 
+-                    let Some(p) = UDPTunnelHeader::ref_from_prefix(&buf) else {
++                    let Some(p) = UDPTunnelHeader::ref_from_prefix(&buf[..len]) else {
+                         continue;
+                     };
+ 
+@@ -779,6 +789,47 @@
+     };
+ 
+     #[tokio::test]
++    async fn punch_survives_late_stun_and_oversized_datagrams() {
++        use super::{HOLE_PUNCH_PACKET_BODY_LEN, NetNS, UdpSocketArray, new_hole_punch_packet};
++        use std::{sync::Arc, time::Duration};
++        use tokio::net::UdpSocket;
++
++        let array = UdpSocketArray::new(1, NetNS::new(None));
++        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
++        let addr = socket.local_addr().unwrap();
++        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let tid = 42;
++        array.add_intreast_tid(tid);
++        array.add_new_socket(socket).await.unwrap();
++
++        // STUN success with a MAPPED-ADDRESS, then a too-large datagram,
++        // an unrelated transaction, and finally the expected punch.
++        let mut stun = [0u8; 32];
++        stun[..8].copy_from_slice(&[1, 1, 0, 12, 0x21, 0x12, 0xa4, 0x42]);
++        stun[20..].copy_from_slice(&[0, 1, 0, 8, 0, 1, 0x20, 0x20, 127, 0, 0, 1]);
++        sender.send_to(&stun, addr).await.unwrap();
++        sender.send_to(&[0u8; 4096], addr).await.unwrap();
++        for id in [tid + 1, tid] {
++            let packet = new_hole_punch_packet(id, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
++            sender.send_to(&packet, addr).await.unwrap();
++        }
++
++        let punched = tokio::time::timeout(Duration::from_secs(3), async {
++            loop {
++                if let Some(p) = array.try_fetch_punched_socket(tid) {
++                    break p;
++                }
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .expect("receiver stopped before the valid punch");
++        assert_eq!(punched.remote_addr, sender.local_addr().unwrap());
++        assert_eq!(punched.socket.local_addr().unwrap(), addr);
++        assert!(array.try_fetch_punched_socket(tid + 1).is_none());
++    }
++
++    #[tokio::test]
+     async fn local_addr_check_rejects_easytier_public_ipv6_route() {
+         let global_ctx = get_mock_global_ctx();
+         let public_route: cidr::Ipv6Inet = "2001:db8::4/128".parse().unwrap();
+--- a/easytier/src/connector/udp_hole_punch/mod.rs
++++ b/easytier/src/connector/udp_hole_punch/mod.rs
+@@ -268,11 +268,21 @@
+     }
+ 
+     #[tracing::instrument(skip(self))]
+-    async fn cone_to_cone(self: Arc<Self>, task_info: PunchTaskInfo) -> Result<(), Error> {
++    async fn cone_to_cone(
++        self: Arc<Self>,
++        task_info: PunchTaskInfo,
++        mut first_delay: Option<Duration>,
++    ) -> Result<(), Error> {
+         let mut backoff = BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000]);
+ 
+         loop {
+-            backoff.sleep_for_next_backoff().await;
++            // Consume the first slot even for a fast start. A rollback after an
++            // RPC failure must always use the original retry delay.
++            let delay = Duration::from_millis(backoff.next_backoff());
++            tokio::time::sleep(first_delay.take().unwrap_or(delay)).await;
++            if self.peer_mgr.has_directly_connected_conn(task_info.dst_peer_id) {
++                break;
++            }
+ 
+             let ret = self
+                 .cone_client
+@@ -385,8 +395,33 @@
+     }
+ }
+ 
+-#[derive(Clone)]
+-struct UdpHolePunchPeerTaskLauncher {}
++#[derive(Clone, Default)]
++struct UdpHolePunchPeerTaskLauncher {
++    eager_start: Option<Instant>,
++}
++
++impl UdpHolePunchPeerTaskLauncher {
++    // Look for newly advertised peers while the full STUN test is running.
++    // Unknown already uses the cone strategy. Keep the original five-second
++    // pass to re-evaluate any still unconnected peers with final NAT types.
++    const START_WINDOW: Duration = Duration::from_millis(2250);
++
++    fn scan_delay(elapsed: Option<Duration>) -> u64 {
++        match elapsed {
++            Some(t) if t < Self::START_WINDOW => 250,
++            Some(t) if t < Duration::from_secs(5) => 5000 - t.as_millis() as u64,
++            _ => 5000,
++        }
++    }
++
++    fn first_delay(&self, local: PeerId, remote: PeerId) -> Option<Duration> {
++        self.eager_start
++            .filter(|t| t.elapsed() < Self::START_WINDOW)
++            // Give one end a head start. The other can still initiate if the
++            // first attempt is lost or the peer uses an older version.
++            .map(|_| Duration::from_millis(if local < remote { 200 } else { 750 }))
++    }
++}
+ 
+ #[derive(Clone, Debug, Hash, Eq, PartialEq)]
+ struct PunchTaskInfo {
+@@ -512,7 +547,10 @@
+             .my_nat_type
+             .get_punch_hole_method(item.dst_nat_type, global_ctx);
+         match punch_method {
+-            UdpPunchClientMethod::ConeToCone => tokio::spawn(data.cone_to_cone(item)),
++            UdpPunchClientMethod::ConeToCone => {
++                let delay = self.first_delay(data.peer_mgr.my_peer_id(), item.dst_peer_id);
++                tokio::spawn(data.cone_to_cone(item, delay))
++            }
+             UdpPunchClientMethod::SymToCone => tokio::spawn(data.sym_to_cone(item)),
+             UdpPunchClientMethod::EasySymToEasySym => tokio::spawn(data.both_easy_sym(item)),
+             _ => unreachable!(),
+@@ -524,7 +562,7 @@
+     }
+ 
+     fn loop_interval_ms(&self) -> u64 {
+-        5000
++        Self::scan_delay(self.eager_start.map(|t| t.elapsed()))
+     }
+ }
+ 
+@@ -543,10 +581,14 @@
+ 
+ impl UdpHolePunchConnector {
+     pub fn new(peer_mgr: Arc<PeerManager>) -> Self {
++        let flags = peer_mgr.get_global_ctx().get_flags();
++        let eager = flags.p2p_only && flags.need_p2p && !flags.lazy_p2p && !flags.disable_p2p;
+         Self {
+             server: UdpHolePunchServer::new(peer_mgr.clone()),
+             client: PeerTaskManager::new_with_external_signal(
+-                UdpHolePunchPeerTaskLauncher {},
++                UdpHolePunchPeerTaskLauncher {
++                    eager_start: eager.then(Instant::now),
++                },
+                 peer_mgr.clone(),
+                 Some(peer_mgr.p2p_demand_notify()),
+             ),
+@@ -608,6 +650,27 @@
+ 
+     use super::{RUN_TESTING, UdpHolePunchConnector, UdpHolePunchPeerTaskLauncher};
+ 
++    #[test]
++    fn uulite_startup_schedule_is_bounded() {
++        use std::time::{Duration, Instant};
++        type Launcher = UdpHolePunchPeerTaskLauncher;
++
++        assert_eq!(Launcher::scan_delay(None), 5000);
++        assert_eq!(Launcher::scan_delay(Some(Duration::ZERO)), 250);
++        assert_eq!(Launcher::scan_delay(Some(Launcher::START_WINDOW)), 2750);
++        assert_eq!(Launcher::scan_delay(Some(Duration::from_secs(5))), 5000);
++        assert_eq!(Launcher::default().first_delay(1, 2), None);
++        let fast = Launcher {
++            eager_start: Some(Instant::now()),
++        };
++        assert_eq!(fast.first_delay(1, 2), Some(Duration::from_millis(200)));
++        assert_eq!(fast.first_delay(2, 1), Some(Duration::from_millis(750)));
++        let done = Launcher {
++            eager_start: Some(Instant::now() - Duration::from_secs(6)),
++        };
++        assert_eq!(done.first_delay(1, 2), None);
++    }
++
+     pub fn replace_stun_info_collector(peer_mgr: Arc<PeerManager>, udp_nat_type: NatType) {
+         let collector = Box::new(MockStunInfoCollector { udp_nat_type });
+         peer_mgr
+@@ -627,7 +690,7 @@
+     }
+ 
+     async fn collect_lazy_punch_peers(peer_mgr: Arc<PeerManager>) -> Vec<u32> {
+-        let launcher = UdpHolePunchPeerTaskLauncher {};
++        let launcher = UdpHolePunchPeerTaskLauncher::default();
+         let data = launcher.new_data(peer_mgr);
+         launcher
+             .collect_peers_need_task(&data)
+--- a/easytier/src/common/constants.rs
++++ b/easytier/src/common/constants.rs
+@@ -37,6 +37,6 @@
+ pub const EASYTIER_VERSION: &str = git_version::git_version!(
+     args = ["--abbrev=8", "--always", "--dirty=~"],
+     prefix = concat!(env!("CARGO_PKG_VERSION"), "-"),
+-    suffix = "",
+-    fallback = env!("CARGO_PKG_VERSION")
++    suffix = "-uulite-nat3.2",
++    fallback = concat!(env!("CARGO_PKG_VERSION"), "-uulite-nat3.2")
+ );

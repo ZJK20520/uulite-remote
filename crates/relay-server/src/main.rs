@@ -50,12 +50,10 @@ struct Args {
     /// /24 prefix for EasyTier virtual IPs (or env UU_VPN_PREFIX, default: 10.144.30)
     #[arg(long)]
     vpn_prefix: Option<String>,
-    /// Optional QUIC relay address hint (or env UU_RELAY_ADDR)
-    #[arg(long)]
+    // Accept obsolete flags from existing service units without enabling a data relay.
+    #[arg(long, hide = true)]
     relay_addr: Option<String>,
-    /// Allow clients to fall back to server traffic relay (`true` = P2P + relay fallback,
-    /// `false` = pure P2P only; env UU_ALLOW_RELAY, default: true)
-    #[arg(long)]
+    #[arg(long, hide = true)]
     allow_relay: Option<bool>,
 }
 
@@ -63,20 +61,6 @@ fn resolve_opt(cli: Option<String>, env_key: &str, default: &str) -> String {
     cli.filter(|v| !v.trim().is_empty())
         .or_else(|| std::env::var(env_key).ok().filter(|v| !v.trim().is_empty()))
         .unwrap_or_else(|| default.to_string())
-}
-
-fn resolve_bool(cli: Option<bool>, env_key: &str, default: bool) -> bool {
-    if let Some(v) = cli {
-        return v;
-    }
-    if let Ok(raw) = std::env::var(env_key) {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => return true,
-            "0" | "false" | "no" | "off" => return false,
-            _ => {}
-        }
-    }
-    default
 }
 
 struct DeviceEntry {
@@ -94,8 +78,6 @@ struct ServerState {
     et_network: String,
     et_secret: String,
     vpn_prefix: String,
-    relay_addr: String,
-    allow_relay: bool,
     by_id: HashMap<String, DeviceEntry>,
 }
 
@@ -194,7 +176,7 @@ async fn handle_health(State(state): State<Shared>) -> Json<Value> {
         "service": "uu-relay-server",
         "version": "3.9.2",
         "et_enabled": !s.et_peer.trim().is_empty(),
-        "allow_relay": s.allow_relay,
+        "allow_relay": false,
         "peers": s.by_id.values().filter(|e| !e.controller_only).count(),
         "controllers": s.by_id.values().filter(|e| e.controller_only).count(),
     }))
@@ -301,7 +283,6 @@ async fn handle_register(
     };
 
     let peers = s.peers_for(&id);
-    let relay_addr = s.relay_addr.clone();
     let et_server = s.et_peer.clone();
     let et_network = if et_server.is_empty() {
         String::new()
@@ -313,7 +294,6 @@ async fn handle_register(
     } else {
         s.et_secret.clone()
     };
-    let allow_relay = s.allow_relay;
     (
         StatusCode::OK,
         Json(RegisterResp {
@@ -321,11 +301,11 @@ async fn handle_register(
             error: String::new(),
             self_device,
             peers,
-            relay_addr,
+            relay_addr: String::new(),
             et_server,
             et_network,
             et_secret,
-            allow_relay,
+            allow_relay: false,
         }),
     )
 }
@@ -439,8 +419,12 @@ async fn main() {
     let et_network = resolve_opt(args.et_network, "UU_ET_NETWORK", &room);
     let et_secret = resolve_opt(args.et_secret, "UU_ET_SECRET", &secret);
     let vpn_prefix = resolve_opt(args.vpn_prefix, "UU_VPN_PREFIX", "10.144.30");
-    let relay_addr = resolve_opt(args.relay_addr, "UU_RELAY_ADDR", "");
-    let allow_relay = resolve_bool(args.allow_relay, "UU_ALLOW_RELAY", true);
+    if args.allow_relay == Some(true) || args.relay_addr.is_some()
+        || std::env::var_os("UU_RELAY_ADDR").is_some()
+        || std::env::var("UU_ALLOW_RELAY").is_ok_and(|v| !matches!(v.as_str(), "false" | "0"))
+    {
+        tracing::warn!("legacy relay settings ignored, only direct peer sessions are supported");
+    }
 
     let state = Arc::new(Mutex::new(ServerState {
         room: room.clone(),
@@ -450,8 +434,6 @@ async fn main() {
         et_network,
         et_secret,
         vpn_prefix: vpn_prefix.clone(),
-        relay_addr,
-        allow_relay,
         by_id: HashMap::new(),
     }));
 
@@ -479,12 +461,11 @@ async fn main() {
 
     let bind_addr: SocketAddr = addr_str.parse().expect("invalid --addr / UU_ADDR");
     info!(
-        "uu-relay-server v3.9 listening on {} room={} et_peer={} vpn_prefix={} allow_relay={}",
+        "uu-relay-server v3.9 listening on {} room={} et_peer={} vpn_prefix={} direct_only=true",
         bind_addr,
         room,
         if et_peer.is_empty() { "(disabled)" } else { &et_peer },
-        vpn_prefix,
-        allow_relay
+        vpn_prefix
     );
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
@@ -503,10 +484,6 @@ mod tests {
     use axum::http::HeaderValue;
 
     fn test_state(et_peer: &str) -> Shared {
-        test_state_with_relay(et_peer, true)
-    }
-
-    fn test_state_with_relay(et_peer: &str, allow_relay: bool) -> Shared {
         Arc::new(Mutex::new(ServerState {
             room: "100001".into(),
             secret: "top-secret".into(),
@@ -515,15 +492,13 @@ mod tests {
             et_network: "100001".into(),
             et_secret: "top-secret".into(),
             vpn_prefix: "10.144.30".into(),
-            relay_addr: String::new(),
-            allow_relay,
             by_id: HashMap::new(),
         }))
     }
 
     #[tokio::test]
     async fn test_allow_relay_policy_propagated_in_register_and_health() {
-        let st = test_state_with_relay("tcp://203.0.113.10:11010", false);
+        let st = test_state("tcp://203.0.113.10:11010");
         let Json(health) = handle_health(State(st.clone())).await;
         assert_eq!(health["allow_relay"], json!(false));
 
@@ -545,6 +520,7 @@ mod tests {
         assert_eq!(code, StatusCode::OK);
         assert!(reg.ok);
         assert!(!reg.allow_relay);
+        assert!(reg.relay_addr.is_empty());
     }
 
     #[tokio::test]

@@ -299,6 +299,7 @@ pub extern "system" fn Java_com_uulite_remote_NativeBridge_nativeFetchPeers(
     secret: JString,
     device_name: JString,
     device_id: JString,
+    check_private: jni::sys::jboolean,
 ) -> jstring {
     let base = jstr(&mut env, &server_url)
         .trim()
@@ -339,7 +340,13 @@ pub extern "system" fn Java_com_uulite_remote_NativeBridge_nativeFetchPeers(
         if !status.is_success() {
             anyhow::bail!("服务器返回 HTTP {}", status.as_u16());
         }
-        let body: RegisterResp = resp.json().await?;
+        let mut body: RegisterResp = resp.json().await?;
+        let key = if check_private != 0 && body.ok {
+            uu_proto::routed::room_key(&req.room, &req.secret)
+        } else {
+            None
+        };
+        uu_proto::routed::verify_addresses(&mut body.peers, key).await;
         Ok::<RegisterResp, anyhow::Error>(body)
     });
 
@@ -361,12 +368,13 @@ pub extern "system" fn Java_com_uulite_remote_NativeBridge_nativeFetchPeers(
                         id: p.id,
                         code: p.code,
                         name: p.name,
+                        source: if p.lan_addr.is_empty() { "SERVER" } else { "LAN" }.into(),
                         lan_addr: p.lan_addr,
                         ipv6_addr: p.ipv6_addr,
                         quic_addr,
                         virtual_ip: p.virtual_ip,
                         online: p.online,
-                        source: "SERVER".into(),
+
                     }
                 })
                 .collect();
@@ -378,8 +386,8 @@ pub extern "system" fn Java_com_uulite_remote_NativeBridge_nativeFetchPeers(
                 "et_server": reg.et_server,
                 "et_network": reg.et_network,
                 "et_secret": reg.et_secret,
-                "relay_addr": reg.relay_addr,
-                "allow_relay": reg.allow_relay,
+                "relay_addr": "",
+                "allow_relay": false,
             })
             .to_string()
         }
@@ -1529,7 +1537,7 @@ async fn run_android_session_inner(
     }
 
     // Datagram receiver: routes `UF` RS-FEC video shards to video loop & `UA` IMA-ADPCM to AudioTrack.
-    let (fec_dg_tx, mut fec_dg_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (fec_dg_tx, mut fec_dg_rx) = mpsc::channel(512);
     let conn_dg = conn.clone();
     let vm_aud = vm.clone();
     let cb_aud = cb.clone();
@@ -1544,7 +1552,9 @@ async fn run_android_session_inner(
                     if bytes.len() > uu_proto::fec::FEC_HEADER_LEN
                         && bytes[0..2] == uu_proto::fec::FEC_MAGIC
                     {
-                        let _ = fec_dg_tx.try_send(bytes.to_vec());
+                        if let Err(mpsc::error::TrySendError::Closed(_)) = fec_dg_tx.try_send(bytes) {
+                            break;
+                        }
                         continue;
                     }
                     if bytes.len() >= 14 && bytes[0..2] == AUDIO_MAGIC {

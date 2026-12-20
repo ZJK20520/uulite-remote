@@ -730,7 +730,51 @@ mod win_gpu {
         best.map(|(_, _, a, d)| (a, d))
     }
 
+    // The async MFT has separate NeedInput and HaveOutput events. Sleep
+    // briefly between empty polls without rounding each sleep to a full
+    // scheduler tick. Never block on GetEvent: drivers can stop signalling.
+    struct PollWait(Option<std::os::windows::io::OwnedHandle>);
+
+    impl PollWait {
+        fn new() -> Self {
+            use std::os::windows::io::{FromRawHandle, OwnedHandle};
+            use windows_sys::Win32::System::Threading::*;
+            unsafe {
+                let timer = CreateWaitableTimerExW(
+                    std::ptr::null(), std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+                );
+                Self((!timer.is_null()).then(|| OwnedHandle::from_raw_handle(timer)))
+            }
+        }
+
+        fn pause(&self, elapsed: std::time::Duration) {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::Threading::*;
+            if let Some(timer) = &self.0 {
+                if elapsed.as_micros() < 180 {
+                    std::thread::yield_now();
+                    return;
+                }
+                let due = if elapsed.as_millis() < 8 { -2_000i64 } else { -5_000 };
+                unsafe {
+                    let t = timer.as_raw_handle();
+                    if SetWaitableTimer(t, &due, 0, None, std::ptr::null(), 0) != 0 {
+                        WaitForSingleObject(t, 2);
+                        return;
+                    }
+                }
+            }
+            if elapsed.as_millis() < 2 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
     pub struct GpuZeroCopyPipeline {
+        poll_wait: PollWait,
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         video_device: ID3D11VideoDevice,
@@ -1087,6 +1131,9 @@ mod win_gpu {
                 let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
                     _bitfield: 1 << 4, // YCbCr_Matrix = 0 (BT.601), Nominal_Range = 1 (16..235)
                 };
+                // Progressive desktop frames need color conversion only. Avoid
+                // optional driver video enhancement passes competing with 3D.
+                video_context.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
                 video_context.VideoProcessorSetStreamColorSpace(&vp, 0, &in_cs);
                 video_context.VideoProcessorSetOutputColorSpace(&vp, &out_cs);
 
@@ -1295,6 +1342,7 @@ mod win_gpu {
                     video_context,
                     dxgi_mgr,
                     cross_gpu,
+                    poll_wait: PollWait::new(),
                     dupl: Some(dupl),
                     mft,
                     event_gen,
@@ -1580,11 +1628,7 @@ mod win_gpu {
                                 }
                             }
                             Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                                if t_enc.elapsed() < std::time::Duration::from_millis(2) {
-                                    std::thread::yield_now();
-                                } else {
-                                    std::thread::sleep(std::time::Duration::from_millis(1));
-                                }
+                                self.poll_wait.pause(t_enc.elapsed());
                             }
                             Err(e) => return Err(e.into()),
                         }
@@ -1619,11 +1663,7 @@ mod win_gpu {
                                 if !self.out_queue.is_empty() {
                                     break;
                                 }
-                                if t_enc.elapsed() < std::time::Duration::from_millis(2) {
-                                    std::thread::yield_now();
-                                } else {
-                                    std::thread::sleep(std::time::Duration::from_millis(1));
-                                }
+                                self.poll_wait.pause(t_enc.elapsed());
                             }
                             Err(e) => return Err(e.into()),
                         }

@@ -1,4 +1,4 @@
-# UU Lite v3 自建服务端一键部署（中心信令服 + EasyTier P2P 打洞/中继节点）
+# UU Lite v3 自建服务端一键部署（中心信令服 + EasyTier 直连协调节点）
 # 用法：
 #   cd deploy
 #   cp .env.example .env
@@ -19,7 +19,7 @@ services:
       UU_ET_PEER: "tcp://${PUBLIC_IP:?请在 .env 设置 PUBLIC_IP}:${ET_PORT:-11010}"
       UU_VPN_PREFIX: "${UU_VPN_PREFIX:-10.144.30}"
       UU_ID_SALT: "${UU_ID_SALT:-uulite-v3}"
-      UU_ALLOW_RELAY: "${UU_ALLOW_RELAY:-true}"
+      UU_ALLOW_RELAY: "false"
     ports:
       - "${CENTER_PORT:-8090}:8090"
 
@@ -32,19 +32,19 @@ services:
       - "${ET_PORT:-11010}:11010/udp"
     command:
       - "--network-name"
-      - "${UU_ROOM:?请在 .env 设置 UU_ROOM}"
+      - "coord-${UU_ROOM:?请在 .env 设置 UU_ROOM}"
       - "--network-secret"
       - "${UU_SECRET:?请在 .env 设置 UU_SECRET}"
       - "--hostname"
-      - "uulite-relay"
-      - "--ipv4"
-      - "${UU_VPN_PREFIX:-10.144.30}.254"
+      - "uulite-coord"
       - "--no-tun"
       - "true"
       - "-l"
       - "11010"
+      # Empty allowlist blocks payload forwarding. Only coordination RPC is allowed.
       - "--relay-network-whitelist"
-      - "${UU_ROOM:?请在 .env 设置 UU_ROOM}"
+      - "--relay-all-peer-rpc"
+      - "true"
       - "--multi-thread"
       - "true"
       - "--console-log-level"

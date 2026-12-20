@@ -88,18 +88,19 @@ fn main() {
     );
     let _ = std::fs::write(&gen_rc, rc_content);
 
+    // GNU windres passes its arguments through a narrow-character shell on
+    // Windows. Compile relative to Cargo's output directory so source paths
+    // containing characters such as Chinese characters do not drop the app icon.
+    if let Err(err) = std::fs::copy(assets_dir.join("uulite.ico"), out_dir.join("uulite.ico")) {
+        println!("cargo:warning=Unable to stage Windows icon: {err}");
+        return;
+    }
     let obj_file = out_dir.join("uulite_res.o");
     let candidates = ["windres", "x86_64-w64-mingw32-windres"];
     for tool in candidates {
         let status = Command::new(tool)
-            .arg("-I")
-            .arg(&assets_dir)
-            .arg("-i")
-            .arg(&gen_rc)
-            .arg("-O")
-            .arg("coff")
-            .arg("-o")
-            .arg(&obj_file)
+            .current_dir(&out_dir)
+            .args(["-i", "uulite_gen.rc", "-O", "coff", "-o", "uulite_res.o"])
             .status();
         if let Ok(st) = status {
             if st.success() {

@@ -81,9 +81,6 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
 
     // Cross-region resilience & hot network switch state
     private var userClosing: Boolean = false
-    private var skipIpv6ThisSession: Boolean = false
-    private var forceRelayThisSession: Boolean = false
-    private var autoEscalatedRelay: Boolean = false
     private var reconnectAttempts: Int = 0
     private var connectedAtMs: Long = 0L
     private var pendingReconnectRunnable: Runnable? = null
@@ -101,6 +98,7 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
     private var liveKbps: Int = 0
     private val displays = mutableListOf<RemoteDisplay>()
     private var activeMonitorIdx: Int = 0
+    private var confirmedMonitorIdx: Int? = null
 
     // Watch Mode zoom/pan & pen state
     private var watchZoom: Float = 1f
@@ -124,7 +122,25 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
     private var downTimeMs: Long = 0L
     private var movedBeyondSlop: Boolean = false
     private var twoFingerGesture: Boolean = false
-    private var twoFingerLastY: Float = 0f
+    private var twoFingerLastY = 0f
+    private var twoFingerLastX = 0f
+    private var initialSpan = 0f
+    private var initialZoom = 1f
+    private var fingerCount = 0
+    private lateinit var floatingPad: FloatingKeyPad
+    private var hardwareButtons = 0
+    private var lastPadTap = -1L
+    private var lastPadX = 0f
+    private var lastPadY = 0f
+    private var doubleTapHeld = false
+    private var pinching = false
+    private var rightBtnHeld = false
+    private val heldKeys = mutableMapOf<Int, KeyMapper.WinKey>()
+    private val mappings by lazy { getSharedPreferences("remote_input", Context.MODE_PRIVATE) }
+    private val shortcuts = listOf("off", "ctrl_c", "ctrl_v", "ctrl_z", "ctrl_a", "ctrl_s", "win_d", "win_tab", "esc", "taskmgr")
+    private val shortcutNames by lazy {
+        listOf(tr("关闭", "Off"), "Ctrl+C", "Ctrl+V", "Ctrl+Z", "Ctrl+A", "Ctrl+S", "Win+D", "Win+Tab", "Esc", "Ctrl+Shift+Esc")
+    }
     private var lastMoveSendMs: Long = 0L
     private var longPressRunnable: Runnable? = null
     private var directDragActive: Boolean = false
@@ -185,7 +201,6 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
         peerLanAddr = intent.getStringExtra("peer_lan").orEmpty()
         peerIpv6Addr = intent.getStringExtra("peer_ipv6").orEmpty()
         peerVirtualIp = intent.getStringExtra("peer_vip").orEmpty()
-        forceRelayThisSession = cfg.serverAllowRelay && (cfg.forceRelayMode || (peerId.isNotEmpty() && cfg.isPeerForceRelay(peerId)))
         roomSecret = intent.getStringExtra("secret").orEmpty()
         baseSecret = intent.getStringExtra("base_secret").orEmpty().ifEmpty { cfg.secret }
         peerName = intent.getStringExtra("peer_name").orEmpty().ifEmpty { primaryAddr }
@@ -205,40 +220,17 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
         if (DebugLog.isVpnActive(this) && !isOnWifiOrEthernet()) {
             toast(tr("检测到已开启 VPN/代理，若直连失败请在代理中将 UU Lite 设为绕过", "VPN/Proxy active — add UU Lite to VPN bypass if P2P fails"))
         }
-        // Ensure EasyTier is running and matches this peer's mode (P2P vs TCP Relay).
-        // When EasyTier is already warm with matching policy (the common case), connect at 0ms delay!
-        val etRunning = AndroidEtManager.isRunning()
-        val etPolicyMismatch = etRunning && (
-            AndroidEtManager.isForceRelayActive() != forceRelayThisSession ||
-                AndroidEtManager.isPureP2pMode() != (!cfg.serverAllowRelay)
-            )
-        val needColdStartEt = peerVirtualIp.isNotEmpty() && !etRunning &&
+        // Preserve the direct tunnel across retries. Old relay preferences are ignored.
+        val needColdStartEt = peerVirtualIp.isNotEmpty() && !AndroidEtManager.isRunning() &&
             cfg.lastSelfVip.isNotEmpty() && cfg.lastEtNetwork.isNotEmpty()
-        if (peerVirtualIp.isNotEmpty() && (etPolicyMismatch || needColdStartEt)) {
+        if (needColdStartEt) {
             statusBanner.visibility = View.VISIBLE
-            statusBanner.text = when {
-                !cfg.serverAllowRelay -> tr("正在以纯 P2P 模式连接 $peerName...", "Connecting to $peerName (Pure P2P)...")
-                forceRelayThisSession -> tr("正在以跨地区 TCP 中继稳连模式连接 $peerName...", "Connecting to $peerName (TCP Relay)...")
-                else -> tr("正在以智能直连模式连接 $peerName...", "Connecting to $peerName...")
-            }
+            statusBanner.text = tr("正在直连 $peerName...", "Connecting directly to $peerName...")
             bgExec.execute {
-                if (needColdStartEt) {
-                    AndroidEtManager.ensureStarted(
-                        context = applicationContext,
-                        selfVip = cfg.lastSelfVip,
-                        hostname = cfg.deviceName(),
-                        etNetwork = cfg.lastEtNetwork,
-                        etSecret = cfg.lastEtSecret,
-                        etServer = cfg.lastEtServer,
-                        quicPort = cfg.quicPort,
-                        peerVips = listOf(peerVirtualIp),
-                        forceRelay = forceRelayThisSession,
-                        allowRelay = cfg.serverAllowRelay,
-                        forceRestart = false
-                    )
-                } else {
-                    AndroidEtManager.restart(forceRelayThisSession, cfg.serverAllowRelay)
-                }
+                AndroidEtManager.ensureStarted(
+                    applicationContext, cfg.lastSelfVip, cfg.deviceName(), cfg.lastEtNetwork,
+                    cfg.lastEtSecret, cfg.lastEtServer, cfg.quicPort, listOf(peerVirtualIp)
+                )
                 AndroidEtManager.waitUntilReady(peerVirtualIp, 2600L)
                 uiHandler.post {
                     if (!userClosing) startSession(viewOnly)
@@ -276,7 +268,6 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
                 lastNetHandle = h
                 // Genuine Wi-Fi <-> 5G network handoff: clear route cache & per-session skips and recycle EasyTier.
                 try { NativeBridge.nativeClearRouteCache() } catch (_: Throwable) {}
-                skipIpv6ThisSession = false
                 reconnectAttempts = 0
                 scheduleAutoReconnect(
                     reason = "检测到网络切换，正在热切换链路重连...",
@@ -327,7 +318,7 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
         if (peerLanAddr.isNotEmpty() && (onLanCapable || !isPrivateLanAddr(peerLanAddr))) {
             candidates.add(peerLanAddr)
         }
-        if (!forceRelayThisSession && !skipIpv6ThisSession && peerIpv6Addr.isNotEmpty()) {
+        if (peerIpv6Addr.isNotEmpty()) {
             candidates.add(peerIpv6Addr)
         }
         if (overlay.isNotEmpty()) candidates.add(overlay)
@@ -355,7 +346,7 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
             val mustRestartEt = peerVirtualIp.isNotEmpty() && (restartEt || !AndroidEtManager.isRunning())
             if (mustRestartEt) {
                 bgExec.execute {
-                    AndroidEtManager.restart(forceRelayThisSession, cfg.serverAllowRelay)
+                    AndroidEtManager.restart()
                     AndroidEtManager.waitUntilReady(peerVirtualIp, 2600L)
                     uiHandler.post {
                         if (!userClosing) startSession(viewOnly)
@@ -393,7 +384,12 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
-            setOnTouchListener { _, ev -> handleCanvasTouch(ev) }
+            setOnTouchListener { _, ev ->
+                if (ev.isFromSource(android.view.InputDevice.SOURCE_MOUSE)) handleMouse(ev)
+                else handleCanvasTouch(ev)
+            }
+            setOnGenericMotionListener { _, ev -> handleMouse(ev) }
+            setOnHoverListener { _, ev -> handleMouse(ev) }
         }
         videoHolder.addView(surfaceView)
         videoHolder.addView(drawView)
@@ -448,7 +444,12 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
         }
         rootLayout.addView(imeInput)
 
+        rootLayout.isMotionEventSplittingEnabled = true
         buildFloatingMouseControls()
+        floatingPad = FloatingKeyPad(this, ::tr) { index, key, down ->
+            if (!viewOnly && sessionHandle != 0L) dispatchRemoteKey(-100 - index, key, down)
+        }
+        rootLayout.addView(floatingPad, FrameLayout.LayoutParams(-1, -1))
 
         watchTopBanner = UiKit.label(
             this,
@@ -597,7 +598,7 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
                     v.scaleY = 0.93f
                     if (!viewOnly && handle != 0L) {
                         pressedRemote = true
-                        if (buttonCode == 0) leftBtnHeld = true
+                        if (buttonCode == 0) leftBtnHeld = true else rightBtnHeld = true
                         NativeBridge.nativeSendMouseMove(handle, curX, curY, true)
                         NativeBridge.nativeSendMouseButton(handle, buttonCode, true)
                     }
@@ -610,7 +611,7 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
                         draggingButton = true
                         if (pressedRemote && handle != 0L) {
                             pressedRemote = false
-                            if (buttonCode == 0) leftBtnHeld = false
+                            if (buttonCode == 0) leftBtnHeld = false else rightBtnHeld = false
                             NativeBridge.nativeSendMouseButton(handle, buttonCode, false)
                         }
                     }
@@ -625,7 +626,7 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
                     v.scaleY = 1f
                     if (pressedRemote && handle != 0L) {
                         pressedRemote = false
-                        if (buttonCode == 0) leftBtnHeld = false
+                        if (buttonCode == 0) leftBtnHeld = false else rightBtnHeld = false
                         NativeBridge.nativeSendMouseButton(handle, buttonCode, false)
                     }
                     true
@@ -795,6 +796,7 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
     }
 
     private fun showKeyboardPanelAnimated(tab: Int) {
+        releaseInput()
         keyboardPanel.openTab(tab)
         keyboardPanel.visibility = View.VISIBLE
         keyboardPanel.alpha = 0f
@@ -817,7 +819,9 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
     }
 
     private fun openDrawer(page: DrawerPage) {
+        releaseInput()
         hideKeyboardPanelAnimated()
+        floatingPad.edit(false)
         drawerPage = page
         val wasClosed = !drawerOpen
         drawerOpen = true
@@ -967,12 +971,58 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
             setPadding(dp(3), dp(3), dp(3), dp(3))
         }
         seg.addView(makeSegmentBtn(tr("屏幕触控", "Touch"), !trackpadMode) {
+            releaseInput()
             trackpadMode = false; cfg.trackpadMode = false; updateUiModes(); renderDrawerPage()
         })
         seg.addView(makeSegmentBtn(tr("鼠标指针", "Trackpad"), trackpadMode) {
+            releaseInput()
             trackpadMode = true; cfg.trackpadMode = true; updateUiModes(); renderDrawerPage()
         })
         opCard.addView(seg)
+        val padEnabled = mappings.getBoolean("pad_enabled", false)
+        opCard.addView(makeDrawerSwitchRow(tr("悬浮按键", "Floating keys"), padEnabled) { checked ->
+            releaseInput()
+            mappings.edit().putBoolean("pad_enabled", checked).apply()
+            updateUiModes()
+            renderDrawerPage()
+        })
+        if (padEnabled) {
+            opCard.addView(makeDrawerNavRow(R.drawable.ic_display, tr("编辑悬浮键", "Edit keys"),
+                tr("移动 / 改绑", "Move / Bind")) {
+                closeDrawer()
+                floatingPad.edit(true)
+            })
+            opCard.addView(makeDrawerNavRow(R.drawable.ic_info, tr("重置按键位置", "Reset positions"),
+                tr("当前方向", "Current layout")) { floatingPad.resetPositions() })
+        }
+        opCard.addView(TextView(this).apply {
+            text = tr("轻点左键 · 长按或双指轻点右键 · 指针模式双击按住拖动 · 双指滚动或捏合缩放 · 放大后双指平移",
+                "Tap to click · Hold or two-finger tap for right-click · Double tap and drag on trackpad · Scroll or pinch with two fingers · Pan when zoomed")
+            textSize = 12f
+            setPadding(dp(14), dp(10), dp(14), dp(4))
+            setTextColor(Color.parseColor("#94A3B8"))
+        })
+        for ((key, label) in listOf(
+            "three" to tr("三指轻点", "Three-finger tap"),
+            "volume_up" to tr("音量加", "Volume up"),
+            "volume_down" to tr("音量减", "Volume down")
+        )) {
+            val selected = shortcuts.indexOf(mapping(key)).coerceAtLeast(0)
+            opCard.addView(makeDrawerNavRow(R.drawable.ic_info, label, shortcutNames[selected]) {
+                AlertDialog.Builder(this).setTitle(label)
+                    .setSingleChoiceItems(shortcutNames.toTypedArray(), selected) { dialog, index ->
+                        mappings.edit().putString(key, shortcuts[index]).apply()
+                        dialog.dismiss()
+                        renderDrawerPage()
+                    }.show()
+            })
+        }
+        if (watchZoom > 1f) {
+            opCard.addView(makeDrawerNavRow(R.drawable.ic_display, tr("重置缩放", "Reset zoom"), "100%") {
+                resetWatchZoom()
+                renderDrawerPage()
+            })
+        }
 
         opCard.addView(makeDrawerSwitchRow(tr("显示鼠标按键", "Mouse Buttons"), showMouseButtons) { checked ->
             showMouseButtons = checked; cfg.showMouseButtons = checked; updateUiModes()
@@ -1228,14 +1278,10 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
         netWrap.addView(netTop)
 
         val mbps = String.format("%.1f", liveKbps / 1000.0)
-        val relayNote = when {
-            !cfg.serverAllowRelay -> tr("纯 P2P", "Pure P2P")
-            forceRelayThisSession -> tr("中继稳连", "TCP Relay")
-            else -> activeLink.ifEmpty { tr("检测中", "Probing") }
-        }
+        val connectionNote = activeLink.ifEmpty { tr("纯 P2P", "Pure P2P") }
         val subTv = UiKit.label(
             this,
-            "${liveFps} fps · ${mbps} Mbps · $relayNote · $activeCodecLabel",
+            "${liveFps} fps · ${mbps} Mbps · $connectionNote · $activeCodecLabel",
             11.5f,
             Color.parseColor("#94A3B8")
         ).apply {
@@ -1246,37 +1292,9 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
         card.addView(netWrap)
 
         card.addView(makeDrawerDivider())
-        if (!cfg.serverAllowRelay) {
-            card.addView(makeDrawerNavRow(
-                R.drawable.ic_shield,
-                tr("中继策略", "Relay Policy"),
-                tr("纯 P2P（服务端已禁用）", "Pure P2P Only")
-            ) {
-                toast(tr("服务端已设置 UU_ALLOW_RELAY=false，强制纯 P2P 直连", "Server enforces Pure P2P (relay disabled)"))
-            })
-        } else {
-            val relayWrap = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), dp(4), dp(12), dp(4))
-            }
-            relayWrap.addView(makeDrawerSwitchRow(tr("跨地区稳连（强制 TCP 中继）", "Force TCP Relay"), forceRelayThisSession) { on ->
-                forceRelayThisSession = on
-                skipIpv6ThisSession = on
-                if (peerId.isNotEmpty()) {
-                    cfg.setPeerForceRelay(peerId, on)
-                } else {
-                    cfg.forceRelayMode = on
-                }
-                closeDrawer()
-                scheduleAutoReconnect(
-                    reason = if (on) tr("正在切换为跨地区 TCP 中继稳连（禁用 IPv6/UDP P2P）...", "Switching to TCP Relay...")
-                    else tr("正在切换为智能直连模式...", "Switching to Smart P2P..."),
-                    restartEt = peerVirtualIp.isNotEmpty(),
-                    delayMs = 150L
-                )
-            })
-            card.addView(relayWrap)
-        }
+        card.addView(makeDrawerNavRow(R.drawable.ic_shield, tr("连接方式", "Connection"), "P2P") {
+            toast(tr("仅使用直连，服务器只负责建连协调", "Direct only. Server coordinates connections."))
+        })
 
         card.addView(makeDrawerDivider())
         card.addView(makeDrawerNavRow(R.drawable.ic_refresh, tr("立即重连当前会话", "Reconnect Session"), "") {
@@ -1579,6 +1597,7 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
     // Mode Sync & Layout
     // =========================================================================
     private fun updateUiModes() {
+        floatingPad.visibility = if (!viewOnly && mappings.getBoolean("pad_enabled", false)) View.VISIBLE else View.GONE
         drawView.showCursor = !viewOnly && trackpadMode
         mouseOverlay.visibility = if (!viewOnly && showMouseButtons) View.VISIBLE else View.GONE
         rightDock.visibility = if (dockHidden) View.GONE else View.VISIBLE
@@ -1650,6 +1669,36 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
     // =========================================================================
     // Touch Handling
     // =========================================================================
+    // A physical mouse reports absolute coordinates and button state. Route it
+    // independently of the touchscreen's long-press and trackpad recognizers.
+    private fun handleMouse(ev: MotionEvent): Boolean {
+        if (!ev.isFromSource(android.view.InputDevice.SOURCE_MOUSE) || viewOnly ||
+            sessionHandle == 0L || drawerOpen || floatingPad.editing) return false
+        if (ev.actionMasked == MotionEvent.ACTION_HOVER_EXIT) return false
+        val handle = sessionHandle
+        val next = if (ev.actionMasked == MotionEvent.ACTION_CANCEL) 0 else ev.buttonState and 31
+        val changed = hardwareButtons xor next
+        curX = (ev.x / drawView.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+        curY = (ev.y / drawView.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+        drawView.updateCursor(curX, curY)
+        if (changed != 0 || ev.eventTime - lastMoveSendMs >= 8L ||
+            ev.actionMasked == MotionEvent.ACTION_SCROLL) {
+            NativeBridge.nativeSendMouseMove(handle, curX, curY, changed != 0 || next != 0)
+            lastMoveSendMs = ev.eventTime
+        }
+        for (i in 0..4) {
+            val bit = 1 shl i
+            if ((changed and bit) != 0) NativeBridge.nativeSendMouseButton(handle, i, (next and bit) != 0)
+        }
+        hardwareButtons = next
+        if (ev.actionMasked == MotionEvent.ACTION_SCROLL) {
+            NativeBridge.nativeSendMouseWheel(handle,
+                (ev.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120).toInt(),
+                (ev.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120).toInt())
+        }
+        return true
+    }
+
     private fun handleCanvasTouch(ev: MotionEvent): Boolean {
         val w = drawView.width.toFloat().coerceAtLeast(1f)
         val h = drawView.height.toFloat().coerceAtLeast(1f)
@@ -1710,26 +1759,70 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
         val handle = sessionHandle
         if (handle == 0L) return true
 
+        if (ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+            releaseInput()
+            return true
+        }
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            downTimeMs = ev.eventTime
+            fingerCount = 1
+        }
         if (ev.pointerCount >= 2) {
             cancelLongPress()
-            if (ev.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
-                twoFingerGesture = true
-                twoFingerLastY = (ev.getY(0) + ev.getY(1)) * 0.5f
-                movedBeyondSlop = false
-            } else if (ev.actionMasked == MotionEvent.ACTION_MOVE && twoFingerGesture) {
-                val avgY = (ev.getY(0) + ev.getY(1)) * 0.5f
-                val dy = avgY - twoFingerLastY
-                if (abs(dy) >= dp(6)) {
-                    movedBeyondSlop = true
-                    twoFingerLastY = avgY
-                    val wheel = (dy / dp(10) * 120f).toInt().coerceIn(-360, 360)
-                    if (wheel != 0) NativeBridge.nativeSendMouseWheel(handle, 0, wheel)
+            val span = hypot((ev.getX(0) - ev.getX(1)).toDouble(),
+                (ev.getY(0) - ev.getY(1)).toDouble()).toFloat() * watchZoom
+            // Reconstruct positions in the untransformed parent to avoid zoom feedback.
+            val cx = ((ev.getX(0) + ev.getX(1) - w) / 2f) * watchZoom + watchPanX
+            val cy = ((ev.getY(0) + ev.getY(1) - h) / 2f) * watchZoom + watchPanY
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (directDragActive || doubleTapHeld) {
+                        NativeBridge.nativeSendMouseButton(handle, 0, false)
+                        directDragActive = false
+                        doubleTapHeld = false
+                        movedBeyondSlop = true
+                    }
+                    twoFingerGesture = true
+                    fingerCount = maxOf(fingerCount, ev.pointerCount)
+                    twoFingerLastX = cx
+                    twoFingerLastY = cy
+                    initialSpan = span.coerceAtLeast(1f)
+                    initialZoom = watchZoom
+                    pinching = false
                 }
-            } else if (ev.actionMasked == MotionEvent.ACTION_POINTER_UP && twoFingerGesture && !movedBeyondSlop) {
-                NativeBridge.nativeSendMouseMove(handle, curX, curY, true)
-                NativeBridge.nativeSendMouseButton(handle, 1, true)
-                NativeBridge.nativeSendMouseButton(handle, 1, false)
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = cx - twoFingerLastX
+                    val dy = cy - twoFingerLastY
+                    if (abs(span - initialSpan) > dp(14)) pinching = true
+                    if (pinching || abs(dx) > dp(5) || abs(dy) > dp(5)) movedBeyondSlop = true
+                    if (fingerCount == 2 && movedBeyondSlop) {
+                        if (pinching || watchZoom > 1.01f) {
+                            val next = if (pinching) (initialZoom * span / initialSpan).coerceIn(1f, 4f) else watchZoom
+                            val ratio = next / watchZoom
+                            watchPanX = cx - (twoFingerLastX - watchPanX) * ratio
+                            watchPanY = cy - (twoFingerLastY - watchPanY) * ratio
+                            watchZoom = next
+                            clampWatchPan()
+                            applyWatchTransform()
+                        } else {
+                            val wheel = (dy / dp(10) * 120f).toInt().coerceIn(-360, 360)
+                            if (wheel != 0) NativeBridge.nativeSendMouseWheel(handle, 0, wheel)
+                        }
+                        twoFingerLastX = cx
+                        twoFingerLastY = cy
+                    }
+                }
+                MotionEvent.ACTION_POINTER_UP -> if (ev.pointerCount == 2 &&
+                    !movedBeyondSlop && ev.eventTime - downTimeMs < 350) {
+                    if (fingerCount == 3) runMapping("three")
+                    if (fingerCount == 2) rightClick(handle)
+                    movedBeyondSlop = true
+                }
             }
+            return true
+        }
+        if (twoFingerGesture && ev.actionMasked != MotionEvent.ACTION_DOWN) {
+            if (ev.actionMasked == MotionEvent.ACTION_UP) twoFingerGesture = false
             return true
         }
 
@@ -1740,6 +1833,14 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
                     downTouchX = ev.x; downTouchY = ev.y
                     lastTouchX = ev.x; lastTouchY = ev.y
                     downTimeMs = ev.eventTime
+                    doubleTapHeld = !leftBtnHeld && lastPadTap >= 0 &&
+                        ev.eventTime - lastPadTap <= android.view.ViewConfiguration.getDoubleTapTimeout() &&
+                        hypot((ev.x - lastPadX).toDouble(), (ev.y - lastPadY).toDouble()) < dp(40)
+                    lastPadTap = -1L
+                    if (doubleTapHeld) {
+                        NativeBridge.nativeSendMouseMove(handle, curX, curY, true)
+                        NativeBridge.nativeSendMouseButton(handle, 0, true)
+                    } else if (!leftBtnHeld) scheduleRightClick(handle)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (twoFingerGesture) return true
@@ -1755,11 +1856,19 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
                     val now = ev.eventTime
                     if (now - lastMoveSendMs >= 8L) {
                         lastMoveSendMs = now
-                        NativeBridge.nativeSendMouseMove(handle, curX, curY, leftBtnHeld)
+                        NativeBridge.nativeSendMouseMove(handle, curX, curY, leftBtnHeld || doubleTapHeld)
                     }
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!twoFingerGesture && !movedBeyondSlop && (ev.eventTime - downTimeMs) < 280L) {
+                    cancelLongPress()
+                    if (doubleTapHeld) {
+                        NativeBridge.nativeSendMouseMove(handle, curX, curY, true)
+                        NativeBridge.nativeSendMouseButton(handle, 0, false)
+                        doubleTapHeld = false
+                    } else if (!twoFingerGesture && !movedBeyondSlop && !leftBtnHeld && (ev.eventTime - downTimeMs) < 480L) {
+                        lastPadTap = ev.eventTime
+                        lastPadX = ev.x
+                        lastPadY = ev.y
                         NativeBridge.nativeSendMouseMove(handle, curX, curY, true)
                         NativeBridge.nativeSendMouseButton(handle, 0, true)
                         NativeBridge.nativeSendMouseButton(handle, 0, false)
@@ -1776,16 +1885,7 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
                     curX = nx; curY = ny
                     downTouchX = ev.x; downTouchY = ev.y
                     NativeBridge.nativeSendMouseMove(handle, curX, curY, true)
-                    val lp = Runnable {
-                        if (!movedBeyondSlop && !twoFingerGesture && sessionHandle != 0L) {
-                            movedBeyondSlop = true
-                            NativeBridge.nativeSendMouseMove(sessionHandle, curX, curY, true)
-                            NativeBridge.nativeSendMouseButton(sessionHandle, 1, true)
-                            NativeBridge.nativeSendMouseButton(sessionHandle, 1, false)
-                        }
-                    }
-                    longPressRunnable = lp
-                    uiHandler.postDelayed(lp, 480L)
+                    scheduleRightClick(handle)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (twoFingerGesture) return true
@@ -1821,12 +1921,100 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
         return true
     }
 
+    private fun scheduleRightClick(handle: Long) {
+        cancelLongPress()
+        val pending = Runnable {
+            if (sessionHandle == handle && !viewOnly && !movedBeyondSlop && !twoFingerGesture && !leftBtnHeld) {
+                movedBeyondSlop = true
+                rightClick(handle)
+            }
+        }
+        longPressRunnable = pending
+        uiHandler.postDelayed(pending, 480L)
+    }
+
+    private fun rightClick(handle: Long) {
+        NativeBridge.nativeSendMouseMove(handle, curX, curY, true)
+        NativeBridge.nativeSendMouseButton(handle, 1, true)
+        NativeBridge.nativeSendMouseButton(handle, 1, false)
+    }
+
+    private fun mapping(key: String): String =
+        mappings.getString(key, if (key == "three") "win_tab" else "off") ?: "off"
+
+    private fun runMapping(key: String) {
+        if (viewOnly || sessionHandle == 0L) return
+        val action = mapping(key)
+        if (action == "ctrl_v") pushAndroidClipboardToHost()
+        if (action != "off") KeyMapper.sendCombo(sessionHandle, action)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val handle = sessionHandle
+        if (viewOnly || handle == 0L || drawerOpen || !::floatingPad.isInitialized || floatingPad.editing ||
+            (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP)) {
+            return super.dispatchKeyEvent(event)
+        }
+        val key = when (event.keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP -> "volume_up"
+            KeyEvent.KEYCODE_VOLUME_DOWN -> "volume_down"
+            else -> null
+        }
+        if (key != null && mapping(key) != "off") {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) runMapping(key)
+            return true
+        }
+        if (event.deviceId < 0 || event.flags and KeyEvent.FLAG_SOFT_KEYBOARD != 0) {
+            return super.dispatchKeyEvent(event)
+        }
+        val win = KeyMapper.mapAndroidKeyCode(event.keyCode) ?: return super.dispatchKeyEvent(event)
+        val down = event.action == KeyEvent.ACTION_DOWN
+        dispatchRemoteKey(event.keyCode, win, down)
+        return true
+    }
+
+    private fun dispatchRemoteKey(source: Int, key: KeyMapper.WinKey, down: Boolean) {
+        if (down) {
+            val repeated = heldKeys.containsKey(source)
+            heldKeys[source] = key
+            if (!repeated && heldKeys.values.count { it == key } > 1) return
+        } else if (heldKeys.remove(source) == null || heldKeys.containsValue(key)) return
+        NativeBridge.nativeSendKey(sessionHandle, key.vk, key.scan, down)
+    }
+
+    private fun releaseInput() {
+        cancelLongPress()
+        if (::floatingPad.isInitialized) floatingPad.releaseAll()
+        val handle = sessionHandle
+        if (handle != 0L) {
+            for (wk in heldKeys.values.toList().asReversed()) NativeBridge.nativeSendKey(handle, wk.vk, wk.scan, false)
+            for (i in 0..4) if ((hardwareButtons and (1 shl i)) != 0) NativeBridge.nativeSendMouseButton(handle, i, false)
+            if (leftBtnHeld || directDragActive || doubleTapHeld) NativeBridge.nativeSendMouseButton(handle, 0, false)
+            if (rightBtnHeld) NativeBridge.nativeSendMouseButton(handle, 1, false)
+        }
+        hardwareButtons = 0
+        lastPadTap = -1L
+        doubleTapHeld = false
+        heldKeys.clear()
+        directDragActive = false
+        leftBtnHeld = false
+        rightBtnHeld = false
+        twoFingerGesture = false
+        movedBeyondSlop = true
+    }
+
+    override fun onPause() {
+        releaseInput()
+        super.onPause()
+    }
+
     private fun cancelLongPress() {
         longPressRunnable?.let { uiHandler.removeCallbacks(it) }
         longPressRunnable = null
     }
 
     private fun toggleWatchMode() {
+        releaseInput()
         if (sessionHandle == 0L) return
         if (!viewOnly) {
             viewOnly = true
@@ -1896,14 +2084,11 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
         resetWatchZoom()
         updateUiModes()
         val (pAddr, fbAddr) = computeEffectiveRoutes()
-        // When running over VPS TCP Relay Safe Mode, cap initial Hello parameters to a relay-friendly
-        // envelope (<=60fps / <=4.5Mbps) so an old 144fps/30Mbps preference never floods the relay
-        // or triggers legacy-host queue stalls; user can still adjust live in the drawer at any time.
-        val effFps = if (forceRelayThisSession) targetFps.coerceAtMost(60) else targetFps
-        val effKbps = if (forceRelayThisSession) targetKbps.coerceAtMost(4500) else targetKbps
+        val effFps = targetFps
+        val effKbps = targetKbps
         DebugLog.log(
             "VIEWER",
-            "startSession gen=$gen peer=$peerName vo=$viewOnly forceRelay=$forceRelayThisSession allowRelay=${cfg.serverAllowRelay} p='$pAddr' fb='$fbAddr'"
+            "startSession gen=$gen peer=$peerName vo=$viewOnly directOnly=true p='$pAddr' fb='$fbAddr'"
         )
         statusBanner.visibility = View.VISIBLE
         statusBanner.text = if (viewOnly) tr("正在以观看模式连接 $peerName...", "Connecting to $peerName (Watch)...")
@@ -1953,6 +2138,7 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
     }
 
     private fun stopSession() {
+        releaseInput()
         sessionGen++
         val h = sessionHandle
         sessionHandle = 0L
@@ -2034,38 +2220,17 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
                     DebugLog.log("VIEWER", "onStatus ERROR attempts=$reconnectAttempts link=$activeLink detail=$detail")
                     reconnectAttempts++
                     if (reconnectAttempts <= 6) {
-                        val isLanPath = activeLink.contains("局域网") || activeLink.contains("LAN", ignoreCase = true)
-                        val isStall = detail.contains("STALLED", ignoreCase = true)
-                        val needRestartEt: Boolean
-                        val delayMs: Long
-                        val msg: String
-                        if (cfg.serverAllowRelay && !forceRelayThisSession && !isLanPath && peerVirtualIp.isNotEmpty() &&
-                            (isStall || reconnectAttempts >= 2)
-                        ) {
-                            // Cross-region IPv6/UDP video freeze detected -> temporarily try TRUE TCP
-                            // Relay Safe Mode, and ONLY persist it for this peer after relay actually
-                            // sustains >=10s of live frames (never permanently poison IPv6 on host bugs!).
-                            skipIpv6ThisSession = true
-                            forceRelayThisSession = true
-                            autoEscalatedRelay = true
-                            needRestartEt = true
-                            delayMs = 450L
-                            msg = tr("检测到跨地区链路卡顿，正在尝试纯 TCP 中继稳连...", "Cross-region stall detected, trying TCP Relay...")
+                        val needRestartEt = peerVirtualIp.isNotEmpty() && !AndroidEtManager.isRunning()
+                        val delayMs = 700L * reconnectAttempts.coerceAtMost(3)
+                        val msg = if (DebugLog.isVpnActive(this)) {
+                            tr("检测到 VPN，正在重试直连（第 $reconnectAttempts 次）", "VPN detected. Retrying P2P #$reconnectAttempts")
                         } else {
-                            // Keep the warm EasyTier mesh alive! Only restart if process actually died or after 4 failures.
-                            needRestartEt = peerVirtualIp.isNotEmpty() &&
-                                (!AndroidEtManager.isRunning() || reconnectAttempts == 4)
-                            delayMs = (700L * reconnectAttempts.coerceAtMost(3))
-                            msg = if (!cfg.serverAllowRelay && DebugLog.isVpnActive(this)) {
-                                tr("纯 P2P 直连重试中（第 $reconnectAttempts 次 · 检测到 VPN/代理可能拦截直连）", "Pure P2P retry #$reconnectAttempts (VPN/Proxy may block direct P2P)")
-                            } else {
-                                tr("链路波动，正在自动重连（第 $reconnectAttempts 次）...", "Reconnecting (attempt $reconnectAttempts)...")
-                            }
+                            tr("正在重试直连（第 $reconnectAttempts 次）", "Retrying P2P #$reconnectAttempts")
                         }
                         scheduleAutoReconnect(msg, restartEt = needRestartEt, delayMs = delayMs)
                     } else {
                         statusBanner.visibility = View.VISIBLE
-                        statusBanner.text = if (!cfg.serverAllowRelay && DebugLog.isVpnActive(this)) {
+                        statusBanner.text = if (DebugLog.isVpnActive(this)) {
                             tr("纯 P2P 直连失败（检测到手机开启了 VPN/代理，请在代理软件中绕过 UU Lite 后重试）", "Pure P2P failed (VPN/Proxy active — bypass UU Lite in VPN app and retry)")
                         } else {
                             tr("连接中断：$detail（点右侧「操作→更多」可重连）", "Disconnected: $detail (Open Menu → More to reconnect)")
@@ -2106,15 +2271,7 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
     override fun onWelcome(hostName: String, width: Int, height: Int, fps: Int, codec: Int, linkMode: String) {
         srcW = width.coerceAtLeast(2)
         srcH = height.coerceAtLeast(2)
-        val displayLink = if (forceRelayThisSession &&
-            !linkMode.contains("局域网") &&
-            !linkMode.contains("LAN", ignoreCase = true) &&
-            !linkMode.contains("IPv6", ignoreCase = true)
-        ) {
-            "TCP 中继稳连"
-        } else {
-            linkMode
-        }
+        val displayLink = linkMode
         activeLink = displayLink
         DebugLog.log("VIEWER", "onWelcome host=$hostName ${width}x${height}@${fps} codec=$codec link=$displayLink (raw=$linkMode)")
         activeCodecLabel = when (codec) {
@@ -2133,6 +2290,13 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
 
     override fun onDisplayList(displaysJson: String, activeIndex: Int) {
         uiHandler.post {
+            // The display chooser sets activeMonitorIdx optimistically. Clear only when
+            // the host has actually changed displays, not on a click or a repeated list.
+            val previous = confirmedMonitorIdx
+            confirmedMonitorIdx = activeIndex
+            if (previous != null && previous != activeIndex) {
+                drawView.clearAll()
+            }
             activeMonitorIdx = activeIndex
             displays.clear()
             try {
@@ -2158,6 +2322,7 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
 
     override fun onControlModeResult(controlling: Boolean, holder: String) {
         uiHandler.post {
+            if (!controlling) releaseInput()
             viewOnly = !controlling
             if (controlling) {
                 penMode = false
@@ -2180,10 +2345,6 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
         liveKbps = kbps
         if (fps > 0 && connectedAtMs > 0L && SystemClock.elapsedRealtime() - connectedAtMs >= 10_000L) {
             reconnectAttempts = 0
-            if (autoEscalatedRelay && forceRelayThisSession && peerId.isNotEmpty()) {
-                autoEscalatedRelay = false
-                cfg.setPeerForceRelay(peerId, true)
-            }
         }
         val tv = drawerStatsTv
         val sub = drawerNetSubTv
@@ -2193,8 +2354,8 @@ class ViewerActivity : AppCompatActivity(), SurfaceHolder.Callback, NativeBridge
             tv?.text = if (rttMs > 0) "${rttMs} ms" else "--"
             if (sub != null) {
                 val mbps = String.format("%.1f", kbps / 1000.0)
-                val relayNote = if (forceRelayThisSession) "中继稳连" else activeLink.ifEmpty { "检测中" }
-                sub.text = "${fps} fps · ${mbps} Mbps · $relayNote · $activeCodecLabel"
+                val connectionNote = activeLink.ifEmpty { "检测中" }
+                sub.text = "${fps} fps · ${mbps} Mbps · $connectionNote · $activeCodecLabel"
             }
         }
     }

@@ -1,6 +1,8 @@
 pub mod cc;
 pub mod nic;
 pub mod wol;
+pub mod video_rate;
+pub mod route_quality;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
@@ -118,7 +120,7 @@ pub fn create_quic_endpoint_with_punch(
     // 1280B IPv6 Minimum MTU and never trigger silent cross-ISP IPv6 path drops.
     transport.initial_mtu(1100);
     transport.mtu_discovery_config(None);
-    transport.initial_rtt(Duration::from_millis(35));
+    transport.initial_rtt(cc::INITIAL_RTT);
     // Disable UDP GSO packet batching so bursts don't slam EasyTier's userspace smoltcp forwarder
     // or cross-ISP UDP token-bucket policers.
     transport.enable_segmentation_offload(false);

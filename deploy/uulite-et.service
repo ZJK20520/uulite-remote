@@ -1,13 +1,11 @@
 [Unit]
-Description=uu-lite EasyTier relay node
+Description=uu-lite EasyTier P2P coordinator
 After=network-online.target
 
 [Service]
 User=uulite
-# 这是一份模板：真实部署时把 __NETWORK_SECRET__ / __NETWORK_NAME__ /
-# __RELAY_IPV4__ 换成这台部署自己的值再装到 /etc/systemd/system/。
-# 网络密钥写进仓库等于把整个 EasyTier 网络公开。
-ExecStart=/opt/uulite/easytier/easytier-core --network-name __NETWORK_NAME__ --network-secret __NETWORK_SECRET__ --hostname uulite-relay --ipv4 __RELAY_IPV4__ --no-tun true -l 11010 --relay-network-whitelist __NETWORK_NAME__ --multi-thread true --console-log-level warn
+# The coordination network is separate from the clients' network.
+ExecStart=/opt/uulite/easytier/easytier-core --network-name coord-__NETWORK_NAME__ --network-secret __NETWORK_SECRET__ --hostname uulite-coord --no-tun true -l 11010 --relay-network-whitelist --relay-all-peer-rpc true --multi-thread true --console-log-level warn
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576

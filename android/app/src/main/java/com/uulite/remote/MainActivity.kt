@@ -534,7 +534,7 @@ class MainActivity : AppCompatActivity() {
             col.addView(buildVpnWarningBanner())
         }
 
-        if (cfg.serverUrl.isNotEmpty() && !cfg.serverAllowRelay) {
+        if (cfg.serverUrl.isNotEmpty()) {
             val p2pBanner = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -556,7 +556,7 @@ class MainActivity : AppCompatActivity() {
             })
             p2pBanner.addView(UiKit.label(
                 this,
-                tr("纯 P2P 模式：服务端已禁止中继转发，仅通过直连/打洞通信", "Pure P2P Mode: Server relay disabled, direct/P2P only"),
+                tr("纯 P2P 模式，仅通过局域网、IPv6 或打洞直连", "Direct connections only (LAN, IPv6 or P2P)"),
                 11.8f,
                 Color.parseColor("#1E40AF"),
                 maxLines = 2
@@ -893,15 +893,12 @@ class MainActivity : AppCompatActivity() {
         }
         badgeRow.addView(winBox)
 
-        val isPeerRelay = cfg.serverAllowRelay && (cfg.forceRelayMode || cfg.isPeerForceRelay(peer.id))
         val linkTag = when {
             peer.activeLink.contains("局域网") || peer.activeLink.contains("LAN", ignoreCase = true) -> "LAN"
             peer.activeLink.contains("IPv6", ignoreCase = true) -> "IPv6"
-            peer.activeLink.contains("中继") -> tr("中继稳连", "Relay")
             peer.activeLink.contains("EasyTier", ignoreCase = true) || peer.activeLink.contains("P2P", ignoreCase = true) ->
-                if (isPeerRelay) tr("中继稳连", "Relay") else "P2P"
+                "P2P"
             peer.lanDiscovered -> "LAN"
-            isPeerRelay && peer.virtualIp.isNotEmpty() -> tr("中继稳连", "Relay")
             peer.ipv6Addr.isNotEmpty() -> "IPv6"
             peer.virtualIp.isNotEmpty() -> "P2P"
             else -> ""
@@ -1144,7 +1141,6 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
-        val isPeerRelayHome = cfg.serverAllowRelay && (cfg.forceRelayMode || cfg.isPeerForceRelay(peer.id))
         val linkRoute = buildString {
             if (peer.activeLink.isNotEmpty()) {
                 append(peer.activeLink)
@@ -1154,9 +1150,9 @@ class MainActivity : AppCompatActivity() {
             } else {
                 val parts = mutableListOf<String>()
                 if (peer.lanDiscovered) parts.add(tr("局域网直连", "LAN Direct"))
-                if (!isPeerRelayHome && peer.ipv6Addr.isNotEmpty()) parts.add(tr("公网 IPv6", "Public IPv6"))
+                if (peer.ipv6Addr.isNotEmpty()) parts.add(tr("公网 IPv6", "Public IPv6"))
                 if (peer.virtualIp.isNotEmpty()) {
-                    parts.add(if (isPeerRelayHome) tr("TCP 中继稳连 (${peer.virtualIp})", "TCP Relay (${peer.virtualIp})") else "EasyTier P2P (${peer.virtualIp})")
+                    parts.add("EasyTier P2P (${peer.virtualIp})")
                 }
                 if (parts.isEmpty()) append(tr("待建立连接", "Pending")) else append(parts.joinToString(" / "))
             }
@@ -1659,11 +1655,7 @@ class MainActivity : AppCompatActivity() {
             showAppearanceDialog()
         })
         prefCard.addView(makeHairline())
-        val modeTag = when {
-            !cfg.serverAllowRelay -> tr("纯 P2P", "Pure P2P")
-            cfg.forceRelayMode -> tr("跨地区中继", "TCP Relay")
-            else -> "${cfg.fps}fps·${cfg.kbps / 1000}M"
-        }
+        val modeTag = tr("纯 P2P", "Pure P2P")
         prefCard.addView(makeSettingsRow(R.drawable.ic_sliders, tr("默认画质、链路与操控", "Stream, Link & Input"), modeTag) {
             showStreamPrefsDialog()
         })
@@ -1677,13 +1669,12 @@ class MainActivity : AppCompatActivity() {
         prefCard.addView(makeSettingsRow(
             R.drawable.ic_info,
             tr("关于 UU Lite 远程", "About UU Lite"),
-            if (AndroidEtManager.statusText.isNotEmpty()) "v3.8.0 · ${AndroidEtManager.statusText}" else "v3.8.0"
+            if (AndroidEtManager.statusText.isNotEmpty()) "v${BuildConfig.VERSION_NAME} · ${AndroidEtManager.statusText}" else "v${BuildConfig.VERSION_NAME}"
         ) {
             val detail = AndroidEtManager.lastError.ifBlank {
-                if (!cfg.serverAllowRelay) tr("纯 P2P 策略 · QUIC + 硬件解码", "Pure P2P · QUIC + HW Decode")
-                else tr("EasyTier P2P + QUIC + 硬件解码", "EasyTier P2P + QUIC + HW Decode")
+                tr("纯 P2P · QUIC + 硬件解码", "Pure P2P · QUIC + HW Decode")
             }
-            toast("UU Lite v3.8.0 ($detail)")
+            toast("UU Lite v${BuildConfig.VERSION_NAME} ($detail)")
         })
         col.addView(prefCard)
 
@@ -1858,7 +1849,8 @@ class MainActivity : AppCompatActivity() {
                             cfg.room,
                             cfg.secret,
                             cfg.deviceName(),
-                            cfg.deviceId()
+                            cfg.deviceId(),
+                            onLan
                         )
                         val root = JSONObject(resJson)
                         if (root.optBoolean("ok", false)) {
@@ -1875,17 +1867,12 @@ class MainActivity : AppCompatActivity() {
                             val etSrv = root.optString("et_server")
                             val etNet = root.optString("et_network")
                             val etSec = root.optString("et_secret")
-                            val allowRelay = root.optBoolean("allow_relay", true)
-                            cfg.serverAllowRelay = allowRelay
                             if (selfVip.isNotEmpty() && etNet.isNotEmpty()) {
                                 cfg.lastSelfVip = selfVip
                                 cfg.lastEtServer = etSrv
                                 cfg.lastEtNetwork = etNet
                                 cfg.lastEtSecret = etSec
                                 val wasRunning = AndroidEtManager.isRunning()
-                                val wantForceRelay = allowRelay && cfg.forceRelayMode
-                                val relayChanged = AndroidEtManager.isForceRelayActive() != wantForceRelay ||
-                                    AndroidEtManager.isPureP2pMode() != (!allowRelay)
                                 val vips = merged.values.map { it.virtualIp }.filter { it.isNotEmpty() }
                                 val ok = AndroidEtManager.ensureStarted(
                                     applicationContext,
@@ -1896,17 +1883,11 @@ class MainActivity : AppCompatActivity() {
                                     etSrv,
                                     cfg.quicPort,
                                     vips,
-                                    forceRelay = wantForceRelay,
-                                    allowRelay = allowRelay,
-                                    forceRestart = forceRestartEt || relayChanged
+                                    forceRestart = forceRestartEt
                                 )
                                 if (ok) {
-                                    etRestartedNow = !wasRunning || forceRestartEt || relayChanged
-                                    srvNote = when {
-                                        !allowRelay -> tr("中心服 + 纯 P2P 模式就绪", "Server + Pure P2P Ready")
-                                        wantForceRelay -> tr("中心服 + 中继稳连就绪", "Server + TCP Relay Ready")
-                                        else -> tr("中心服 + EasyTier P2P 就绪", "Server + EasyTier P2P Ready")
-                                    }
+                                    etRestartedNow = !wasRunning || forceRestartEt
+                                    srvNote = tr("中心服 + 纯 P2P 模式就绪", "Server + Pure P2P Ready")
                                 } else if (AndroidEtManager.lastError.isNotEmpty()) {
                                     srvNote = AndroidEtManager.lastError
                                 }
@@ -2027,21 +2008,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun fetchPeerDetailsAsync(peer: PeerItem, allowRetry: Boolean = true) {
-        val wantRelay = cfg.serverAllowRelay && (cfg.forceRelayMode || cfg.isPeerForceRelay(peer.id))
         val allowLan = isOnWifiOrEthernet()
-        val (primaryInit, _) = peer.primaryAndFallback(wantRelay, allowLan)
+        val (primaryInit, _) = peer.primaryAndFallback(allowLan)
         if (primaryInit.isEmpty()) return
 
         ioExec.execute {
             var effectivePeer = peer
-            if (!wantRelay && peer.virtualIp.isNotEmpty() && AndroidEtManager.isRunning()) {
+            if (peer.virtualIp.isNotEmpty() && AndroidEtManager.isRunning()) {
                 val liveV6 = AndroidEtManager.lookupPeerDirectIpv6(peer.virtualIp, cfg.quicPort)
                 if (liveV6.isNotEmpty() && liveV6 != peer.ipv6Addr) {
                     effectivePeer = peer.copy(ipv6Addr = liveV6)
                     updatePeerInPlace(peer.id) { it.copy(ipv6Addr = liveV6) }
                 }
             }
-            val (primary, fallback) = effectivePeer.primaryAndFallback(wantRelay, allowLan)
+            val (primary, fallback) = effectivePeer.primaryAndFallback(allowLan)
             if (primary.isEmpty()) return@execute
 
             var gotWallpaper = wallpaperCache.containsKey(peer.id)
@@ -2079,15 +2059,7 @@ class MainActivity : AppCompatActivity() {
                     if (root.optBoolean("ok", false)) {
                         val rtt = root.optInt("rtt_ms", -1)
                         val rawLink = root.optString("link", "")
-                        val probedLink = if (wantRelay &&
-                            !rawLink.contains("局域网") &&
-                            !rawLink.contains("LAN", ignoreCase = true) &&
-                            !rawLink.contains("IPv6", ignoreCase = true)
-                        ) {
-                            "TCP 中继稳连"
-                        } else {
-                            rawLink
-                        }
+                        val probedLink = rawLink
                         val info = root.optJSONObject("info")
                         if (info != null) {
                             val encArr = info.optJSONArray("encoders")
@@ -2144,8 +2116,7 @@ class MainActivity : AppCompatActivity() {
         fpsOverride: Int = cfg.fps,
         kbpsOverride: Int = cfg.kbps
     ) {
-        val wantRelay = cfg.serverAllowRelay && (cfg.forceRelayMode || cfg.isPeerForceRelay(peer.id))
-        val (primary, fallback) = peer.primaryAndFallback(wantRelay, isOnWifiOrEthernet())
+        val (primary, fallback) = peer.primaryAndFallback(isOnWifiOrEthernet())
         if (primary.isEmpty()) {
             val hint = AndroidEtManager.lastError.ifBlank {
                 "该设备暂无可达地址，请点击刷新以重建网络链路"
@@ -2201,8 +2172,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun runOneShotAction(peer: PeerItem, action: String, okMsg: String) {
-        val wantRelay = cfg.serverAllowRelay && (cfg.forceRelayMode || cfg.isPeerForceRelay(peer.id))
-        val (primary, fallback) = peer.primaryAndFallback(wantRelay, isOnWifiOrEthernet())
+        val (primary, fallback) = peer.primaryAndFallback(isOnWifiOrEthernet())
         if (primary.isEmpty()) { toast("设备不可达"); return }
         val token = if (cfg.accessPin.isEmpty()) cfg.secret else "${cfg.secret}|${cfg.accessPin}"
         ioExec.execute {
@@ -2403,11 +2373,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showStreamPrefsDialog() {
-        val relayStatus = when {
-            !cfg.serverAllowRelay -> tr("服务端已禁用（纯 P2P 模式）", "Disabled by server (Pure P2P)")
-            cfg.forceRelayMode -> tr("已开启（防跨省UDP断流）", "Enabled (TCP Relay)")
-            else -> tr("关闭（智能P2P/IPv6）", "Off (Smart P2P / IPv6)")
-        }
         val items = arrayOf(
             tr("默认帧率：${cfg.fps} 帧（30 / 60 / 90 / 120 / 144）", "Default FPS: ${cfg.fps} (30/60/90/120/144)"),
             tr("默认码率：${cfg.kbps / 1000} Mbps（6 / 12 / 20 / 30）", "Default Bitrate: ${cfg.kbps / 1000} Mbps"),
@@ -2415,12 +2380,10 @@ class MainActivity : AppCompatActivity() {
             tr("操控方式：${if (cfg.trackpadMode) "鼠标指针模式（推荐）" else "屏幕触控模式"}", "Input: ${if (cfg.trackpadMode) "Trackpad Cursor" else "Direct Touch"}"),
             tr("悬浮鼠标按键：${if (cfg.showMouseButtons) "显示" else "隐藏"}", "Mouse Buttons: ${if (cfg.showMouseButtons) "Show" else "Hide"}"),
             tr("同步剪贴板：${if (cfg.syncClipboard) "开启" else "关闭"}", "Clipboard Sync: ${if (cfg.syncClipboard) "On" else "Off"}"),
-            tr("跨地区稳连模式（强制中继）：$relayStatus", "Force TCP Relay: $relayStatus")
         )
         AlertDialog.Builder(this)
             .setTitle(tr("画质、链路与操控默认偏好", "Stream, Link & Input"))
             .setItems(items) { _, which ->
-                var needRestartEt = false
                 when (which) {
                     0 -> cfg.fps = when (cfg.fps) {
                         30 -> 60; 60 -> 90; 90 -> 120; 120 -> 144; else -> 30
@@ -2435,17 +2398,8 @@ class MainActivity : AppCompatActivity() {
                     3 -> cfg.trackpadMode = !cfg.trackpadMode
                     4 -> cfg.showMouseButtons = !cfg.showMouseButtons
                     5 -> cfg.syncClipboard = !cfg.syncClipboard
-                    6 -> {
-                        if (!cfg.serverAllowRelay) {
-                            toast(tr("当前服务端已关闭中继转发（UU_ALLOW_RELAY=false），仅支持纯 P2P 直连", "Server disabled relay (Pure P2P only)"))
-                        } else {
-                            cfg.forceRelayMode = !cfg.forceRelayMode
-                            needRestartEt = true
-                        }
-                    }
                 }
                 renderCurrentScreen()
-                if (needRestartEt) refreshPeers(forceRestartEt = true)
                 showStreamPrefsDialog()
             }
             .setPositiveButton(tr("完成", "Done"), null)

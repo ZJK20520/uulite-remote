@@ -23,7 +23,8 @@ object NativeBridge {
         room: String,
         secret: String,
         deviceName: String,
-        deviceId: String
+        deviceId: String,
+        checkPrivate: Boolean
     ): String
     external fun nativeParseShareUri(raw: String): String
     external fun nativeFetchWallpaper(

@@ -5,7 +5,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$BuildRoot = "C:\UULiteBuild\uu-lite-v3"
+$BuildRoot = Join-Path "C:\UULiteBuild" ("android-stage-" + [guid]::NewGuid().ToString("N"))
 $JdkDir = Join-Path $ToolsRoot "jdk17"
 $SdkDir = Join-Path $ToolsRoot "sdk"
 $GradleDir = Join-Path $ToolsRoot "gradle"
@@ -17,8 +17,13 @@ if (-not (Test-Path "$GradleDir\bin\gradle.bat")) { throw "Gradle not found at $
 
 # Mirror workspace to ASCII path C:\UULiteBuild\uu-lite-v3 so NDK clang & Gradle never choke on CJK paths.
 New-Item -ItemType Directory -Force -Path $BuildRoot | Out-Null
-robocopy $RepoRoot $BuildRoot /MIR /XD target dist-v3 out .git .gradle build /XF *.exe *.apk | Out-Null
-if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE)" }
+# Stage sources only. Never mirror over an existing development checkout.
+foreach ($part in @("android", "crates")) {
+    robocopy (Join-Path $RepoRoot $part) (Join-Path $BuildRoot $part) /E /XD target .gradle build /XF *.exe *.apk | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE)" }
+}
+Copy-Item (Join-Path $RepoRoot 'Cargo.toml') $BuildRoot
+Write-Host "Android stage: $BuildRoot"
 
 $env:JAVA_HOME = $JdkDir
 $env:ANDROID_HOME = $SdkDir
@@ -87,7 +92,7 @@ Push-Location (Join-Path $BuildRoot "android")
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try {
-    & cmd /c "`"$GradleDir\bin\gradle.bat`" assembleRelease --no-daemon"
+    & "$GradleDir\bin\gradle.bat" assembleRelease --no-daemon
     if ($LASTEXITCODE -ne 0) { throw "gradle assembleRelease failed ($LASTEXITCODE)" }
 } finally {
     $ErrorActionPreference = $prevEap
@@ -97,7 +102,7 @@ try {
 $ApkSrc = Join-Path $BuildRoot "android\app\build\outputs\apk\release\app-release.apk"
 if (-not (Test-Path $ApkSrc)) { throw "APK not produced at $ApkSrc" }
 
-$Ver = (Select-String -Path (Join-Path $RepoRoot "android\app\build.gradle.kts") -Pattern 'versionName\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+$Ver = (Select-String -Path (Join-Path $RepoRoot "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
 $OutDir = Join-Path $RepoRoot "out"
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $ApkDst = Join-Path $OutDir "UULite-v$Ver-Android.apk"
