@@ -255,9 +255,12 @@ powershell -ExecutionPolicy Bypass -File tools\package-v3.ps1 -Mode private
 ```
 
 #### 3. 构建 Android 主控端 APK（arm64-v8a）
+
+以下命令生成开发调试包。正式版使用固定签名，构建时去掉 `-DebugApk`，并按[正式签名与升级说明](docs/android-signing.md)配置凭据。
+
 需准备 JDK 17、Android SDK/NDK（API 26+）、Gradle、Rust `aarch64-linux-android` target 及 EasyTier arm64 静态二进制：
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\build-android.ps1
+powershell -ExecutionPolicy Bypass -File tools\build-android.ps1 -DebugApk
 ```
 
 </details>

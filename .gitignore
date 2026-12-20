@@ -32,6 +32,10 @@
 *.aab
 *.jks
 *.keystore
+*.p12
+*.dpapi
+*.keystore.b64
+keystore.properties
 
 # ---- logs / scratch / local verification ----
 /logs/

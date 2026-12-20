@@ -5,12 +5,18 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      android_only:
+        description: Build and verify Android only
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   server-linux:
+    if: github.event_name == 'push' || !inputs.android_only
     name: Build uu-relay-server (Linux x86_64)
     runs-on: ubuntu-latest
     steps:
@@ -31,6 +37,7 @@ jobs:
           path: uu-relay-server-linux-x86_64.tar.gz
 
   client-windows:
+    if: github.event_name == 'push' || !inputs.android_only
     name: Build Public Windows Installer + Server EXE
     runs-on: windows-latest
     steps:
@@ -190,7 +197,9 @@ jobs:
           expected="$(tr -d '\r\n' < unsigned/release-cert.sha256)"
           [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
           "$bt/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/verification"
-          grep -Fx "Signer #1 certificate SHA-256 digest: $expected" "$RUNNER_TEMP/verification"
+          # Build Tools 34 and 37 use different signer labels. Exclude public-key hashes.
+          actual="$(awk '/ certificate SHA-256 digest: / {print $NF}' "$RUNNER_TEMP/verification" | sort -u)"
+          [[ "$actual" == "$expected" ]] || { echo "Unexpected Android signing certificate"; exit 1; }
           grep -Fx 'Number of signers: 1' "$RUNNER_TEMP/verification"
           "$bt/aapt" dump badging "$apk" > "$RUNNER_TEMP/manifest"
           grep -F "package: name='com.uulite.remote'" "$RUNNER_TEMP/manifest" | grep -F "versionName='$ver'"
@@ -214,7 +223,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo chmod 666 /dev/kvm
+          sudo chown "$(id -u)" /dev/kvm
           export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           image="system-images;android-34;google_apis;x86_64"
           sdkmanager --install "emulator" "$image" >/dev/null

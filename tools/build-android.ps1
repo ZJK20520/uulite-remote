@@ -1,6 +1,7 @@
 # Build script for UU Lite Android Controller APK (arm64-v8a Rust QUIC JNI + Kotlin MediaCodec)
 param(
-    [string]$ToolsRoot = "C:\UULiteBuild\android-tools"
+    [string]$ToolsRoot = "C:\UULiteBuild\android-tools",
+    [switch]$DebugApk
 )
 
 $ErrorActionPreference = "Stop"
@@ -15,11 +16,27 @@ if (-not (Test-Path "$JdkDir\bin\java.exe")) { throw "JDK 17 not found at $JdkDi
 if (-not $NdkDir) { throw "Android NDK not found under $SdkDir\ndk" }
 if (-not (Test-Path "$GradleDir\bin\gradle.bat")) { throw "Gradle not found at $GradleDir" }
 
-# Mirror workspace to ASCII path C:\UULiteBuild\uu-lite-v3 so NDK clang & Gradle never choke on CJK paths.
+$Ver = (Select-String -Path (Join-Path $RepoRoot "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+if (-not $DebugApk) {
+    $KeyRoot = Join-Path $env:LOCALAPPDATA 'UULite\Signing'
+    $KeyStore = Join-Path $KeyRoot 'release.p12'
+    $KeyPassword = Join-Path $KeyRoot 'release.password.dpapi'
+    if (!(Test-Path $KeyStore) -or !(Test-Path $KeyPassword)) {
+        throw 'No release credentials. Use -DebugApk for development. See docs/android-signing.md.'
+    }
+    $Signer = Get-ChildItem "$SdkDir\build-tools\*\lib\apksigner.jar" |
+        Where-Object { $_.Directory.Parent.Name -match '^\d+\.\d+\.\d+$' } |
+        Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+    if (!$Signer) { throw 'Android SDK Build Tools missing' }
+    $Expected = (Get-Content -Raw (Join-Path $RepoRoot 'android\release-cert.sha256')).Trim()
+    if ($Expected -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid release certificate fingerprint' }
+}
+
+# Use a separate ASCII staging path for NDK and Gradle.
 New-Item -ItemType Directory -Force -Path $BuildRoot | Out-Null
 # Stage sources only. Never mirror over an existing development checkout.
 foreach ($part in @("android", "crates")) {
-    robocopy (Join-Path $RepoRoot $part) (Join-Path $BuildRoot $part) /E /XD target .gradle build /XF *.exe *.apk | Out-Null
+    robocopy (Join-Path $RepoRoot $part) (Join-Path $BuildRoot $part) /E /XD target .gradle build /XF *.exe *.apk *.p12 *.keystore *.jks *.dpapi | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($LASTEXITCODE)" }
 }
 Copy-Item (Join-Path $RepoRoot 'Cargo.toml') $BuildRoot
@@ -92,20 +109,50 @@ Push-Location (Join-Path $BuildRoot "android")
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 try {
-    & "$GradleDir\bin\gradle.bat" assembleRelease --no-daemon
-    if ($LASTEXITCODE -ne 0) { throw "gradle assembleRelease failed ($LASTEXITCODE)" }
+    $task = if ($DebugApk) { "assembleDebug" } else { "assembleRelease" }
+    & "$GradleDir\bin\gradle.bat" $task "-PappVersion=$Ver" --no-daemon
+    if ($LASTEXITCODE -ne 0) { throw "gradle $task failed ($LASTEXITCODE)" }
 } finally {
     $ErrorActionPreference = $prevEap
     Pop-Location
 }
 
-$ApkSrc = Join-Path $BuildRoot "android\app\build\outputs\apk\release\app-release.apk"
+$ApkRoot = Join-Path $BuildRoot "android\app\build\outputs\apk"
+if ($DebugApk) {
+    $ApkSrc = Join-Path $ApkRoot "debug\app-debug.apk"
+    $Name = "UULite-v$Ver-Android-debug.apk"
+} else {
+    $Unsigned = Join-Path $ApkRoot "release\app-release-unsigned.apk"
+    $Name = "UULite-v$Ver-Android.apk"
+    $ApkSrc = Join-Path $BuildRoot $Name
+    # Decrypt only after Gradle has exited. Never put a password on the command line.
+    $Java = Join-Path $JdkDir "bin\java.exe"
+    try {
+        $Secret = Get-Content -LiteralPath $KeyPassword | ConvertTo-SecureString
+        $env:UULITE_SIGN_STORE_PASS = [Net.NetworkCredential]::new('', $Secret).Password
+        & $Java -jar $Signer.FullName sign --ks $KeyStore --ks-key-alias uulite --ks-pass env:UULITE_SIGN_STORE_PASS `
+            --v4-signing-enabled false --out $ApkSrc $Unsigned
+        if ($LASTEXITCODE) { throw 'APK signing failed' }
+    } finally {
+        Remove-Item Env:UULITE_SIGN_STORE_PASS -ErrorAction SilentlyContinue
+        if ($Secret) { $Secret.Dispose() }
+    }
+    $Report = & $Java -jar $Signer.FullName verify --verbose --print-certs $ApkSrc
+    if ($LASTEXITCODE -or $Report -notcontains 'Number of signers: 1') {
+        throw 'Expected one verified APK signer'
+    }
+    $Digests = @($Report | ForEach-Object {
+        if ($_ -match ' certificate SHA-256 digest: ([0-9a-f]{64})$') { $Matches[1] }
+    } | Sort-Object -Unique)
+    if ($Digests.Count -ne 1 -or $Digests[0] -ne $Expected) {
+        throw 'APK verification failed or signing certificate changed'
+    }
+    Write-Host "Verified release certificate SHA256=$Expected"
+}
 if (-not (Test-Path $ApkSrc)) { throw "APK not produced at $ApkSrc" }
-
-$Ver = (Select-String -Path (Join-Path $RepoRoot "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
 $OutDir = Join-Path $RepoRoot "out"
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-$ApkDst = Join-Path $OutDir "UULite-v$Ver-Android.apk"
+$ApkDst = Join-Path $OutDir $Name
 Copy-Item -Force $ApkSrc $ApkDst
 $Hash = (Get-FileHash $ApkDst -Algorithm SHA256).Hash
 Write-Host ("build-android: OK -> {0} ({1:N0} bytes, SHA256={2})" -f $ApkDst, (Get-Item $ApkDst).Length, $Hash)
