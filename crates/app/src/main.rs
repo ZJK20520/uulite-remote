@@ -12,6 +12,7 @@ mod transfer;
 mod drop_target;
 mod tray;
 mod ui;
+mod updater;
 mod viewer;
 
 use std::net::SocketAddr;
@@ -65,6 +66,9 @@ struct Cli {
     /// Target bitrate in kbps for --capture-agent / viewer (default 10000)
     #[arg(long, default_value_t = 10000)]
     kbps: u32,
+
+    #[arg(long, hide = true)]
+    probe_wan: bool,
 
     /// GPU Lanczos-2 + AMD CAS sharpness level for viewer (0=Off, 1=Soft, 2=Standard, 3=Strong)
     #[arg(long, default_value_t = 2)]
@@ -225,6 +229,7 @@ fn main() -> anyhow::Result<()> {
             cli.height,
             cli.fps,
             cli.kbps,
+            cli.probe_wan,
             capture_agent::parse_codec_cli(&cli.codec),
             cli.view_only,
             cli.client_name,

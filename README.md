@@ -57,6 +57,10 @@
 
 ---
 
+**[v3.9.31 更新日志](docs/releases/v3.9.31.md)** · [Windows x64 安装包](https://github.com/ZJK20520/uulite-remote/releases/download/v3.9.31/UULite-v3.9.31-Setup.exe) · [Android arm64 安装包](https://github.com/ZJK20520/uulite-remote/releases/download/v3.9.31/UULite-v3.9.31-Android.apk)
+
+Android 首次从旧版临时签名迁移前，请先保存连接配置。[固定签名与升级说明](docs/android-signing.md)
+
 ## 📌 声明 | Declarations
 
 **一切开发旨在技术学习与个人自建交流，请勿用于任何非法或未经授权的用途。**
@@ -236,7 +240,7 @@ UU_ALLOW_RELAY=false \
 ```powershell
 # 全量单测 + Release 编译 + 打包公开通用安装包（零写死服务器/密钥）
 powershell -ExecutionPolicy Bypass -File tools\package-v3.ps1 -Mode public
-# 产物：out\UULite-v3.9.30-Setup.exe
+# 产物：out\UULite-v3.9.31-Setup.exe
 ```
 
 <details>
@@ -244,7 +248,7 @@ powershell -ExecutionPolicy Bypass -File tools\package-v3.ps1 -Mode public
 
 #### 1. 静默命令行预配安装
 ```powershell
-.\UULite-v3.9.30-Setup.exe /VERYSILENT /SERVER=http://your-vps:8090 /ROOM=my-room /SECRET=your-secret
+.\UULite-v3.9.31-Setup.exe /VERYSILENT /SERVER=http://your-vps:8090 /ROOM=my-room /SECRET=your-secret
 ```
 
 #### 2. 打包个人私有预配安装包（自用双击即连）

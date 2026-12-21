@@ -88,6 +88,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun tr(zh: String, en: String): String = cfg.t(zh, en)
 
+    private val appUpdate = AppUpdate(this) { cfg.isEn() }
+    private var expandedHardwareId: String? = null
     private val peers = mutableListOf<PeerItem>()
     private val fetchingWallpapers = ConcurrentHashMap.newKeySet<String>()
     private val fetchingInfos = ConcurrentHashMap.newKeySet<String>()
@@ -824,7 +826,7 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
-            scaleType = ImageView.ScaleType.CENTER_CROP
+            scaleType = ImageView.ScaleType.FIT_CENTER
             val bmp = wallpaperCache[peer.id]
             if (bmp != null) setImageBitmap(bmp) else setImageDrawable(UiKit.win11FallbackDrawable())
             alpha = if (peer.online || forceSyncingBadge) 1f else 0.72f
@@ -1046,7 +1048,7 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
-            scaleType = if (isExtremeRatio) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
+            scaleType = ImageView.ScaleType.FIT_CENTER
             if (bmp != null) setImageBitmap(bmp) else setImageDrawable(UiKit.win11FallbackDrawable())
             if (!peer.online) alpha = 0.65f
         }
@@ -1164,18 +1166,47 @@ class MainActivity : AppCompatActivity() {
             tr("硬件编码", "Encoders") to peer.encoders.ifBlank { "H.264 / HEVC" },
             tr("系统 / CPU", "OS / CPU") to buildString {
                 append(peer.osVersion.ifBlank { "Windows 64-bit" })
-                if (peer.cpuCores > 0) append(tr(" · ${peer.cpuCores} 核", " · ${peer.cpuCores} Cores"))
+                if (peer.cpuCores > 0) append(tr(" · ${peer.cpuCores} 线程", " · ${peer.cpuCores} threads"))
             }
         )
         homeSpecs.forEachIndexed { idx, (k, v) ->
             specCard.addView(makeKeyValueRow(k, v, dp(88)))
             if (idx < homeSpecs.lastIndex) specCard.addView(makeHairline())
         }
+        val hardware = hardwareRows(peer)
+        if (hardware.isNotEmpty()) {
+            val details = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            for ((key, value) in hardware) {
+                details.addView(makeHairline())
+                details.addView(makeKeyValueRow(key, value, dp(88)))
+            }
+            val toggle = UiKit.label(this, "", 13f, UiKit.ACCENT_BLUE, bold = true, gravity = Gravity.CENTER)
+            fun showDetails(open: Boolean) {
+                details.visibility = if (open) View.VISIBLE else View.GONE
+                toggle.text = tr("详细配置", "Hardware details") + if (open) "  ▴" else "  ▾"
+            }
+            showDetails(expandedHardwareId == peer.id)
+            toggle.setPadding(0, dp(14), 0, dp(14))
+            toggle.setOnClickListener {
+                expandedHardwareId = if (expandedHardwareId == peer.id) null else peer.id
+                showDetails(expandedHardwareId == peer.id)
+            }
+            specCard.addView(makeHairline())
+            specCard.addView(toggle)
+            specCard.addView(details)
+        }
         col.addView(specCard)
 
         scroll.addView(col)
         return scroll
     }
+
+    private fun hardwareRows(peer: PeerItem) = listOf(
+        "CPU" to peer.cpuModel,
+        tr("主板", "Board") to peer.motherboard,
+        "GPU" to peer.gpuModels,
+        tr("内存", "RAM") to if (peer.ramMb > 0) peer.ramMb.toString() + " MiB" else ""
+    ).filter { it.second.isNotBlank() }
 
     private fun makeKeyValueRow(key: String, value: String, keyWidthPx: Int): LinearLayout {
         return LinearLayout(this).apply {
@@ -1187,7 +1218,7 @@ class MainActivity : AppCompatActivity() {
                     marginEnd = dp(12)
                 }
             })
-            addView(UiKit.label(this@MainActivity, value, 13.5f, UiKit.TEXT_DARK, maxLines = 3, gravity = Gravity.END or Gravity.CENTER_VERTICAL).apply {
+            addView(UiKit.label(this@MainActivity, value, 13.5f, UiKit.TEXT_DARK, maxLines = 16, gravity = Gravity.END or Gravity.CENTER_VERTICAL).apply {
                 setLineSpacing(0f, 1.2f)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
@@ -1325,7 +1356,7 @@ class MainActivity : AppCompatActivity() {
         }
         val rows = listOf(
             "系统版本" to peer.osVersion.ifBlank { "Windows 64-bit" },
-            "处理器" to if (peer.cpuCores > 0) "${peer.cpuCores} 核 CPU" else "待连接获取",
+            "处理器" to if (peer.cpuCores > 0) "${peer.cpuCores} 线程" else "待连接获取",
             "显示器" to if (peer.resolution.isNotEmpty()) "${peer.resolution} @ ${peer.refreshHz}Hz（${peer.displayCount} 块屏）" else "待连接获取",
             "硬件编码" to peer.encoders.ifBlank { "H.264 / HEVC" },
             "网卡 MAC" to peer.macAddr.ifBlank { "00:00:00:00:00:00" },
@@ -1335,7 +1366,7 @@ class MainActivity : AppCompatActivity() {
                 if (peer.code.isNotEmpty()) append(peer.code) else append(peer.id.take(10))
                 if (peer.rttMs >= 0) append(" · ${peer.rttMs} ms")
             }
-        )
+        ) + hardwareRows(peer)
         rows.forEachIndexed { idx, (k, v) ->
             infoCard.addView(makeKeyValueRow(k, v, dp(96)))
             if (idx < rows.lastIndex) infoCard.addView(makeHairline())
@@ -1666,6 +1697,10 @@ class MainActivity : AppCompatActivity() {
             toast(if (cfg.isEn()) "Switched to English" else "已切换为简体中文")
         })
         prefCard.addView(makeHairline())
+        prefCard.addView(makeSettingsRow(R.drawable.ic_info, tr("检查更新", "Check for updates"), "v" + BuildConfig.VERSION_NAME) {
+            appUpdate.checkNow()
+        })
+        prefCard.addView(makeHairline())
         prefCard.addView(makeSettingsRow(
             R.drawable.ic_info,
             tr("关于 UU Lite 远程", "About UU Lite"),
@@ -1981,6 +2016,10 @@ class MainActivity : AppCompatActivity() {
             macAddr = prev.macAddr,
             osVersion = prev.osVersion,
             cpuCores = prev.cpuCores,
+            cpuModel = prev.cpuModel,
+            motherboard = prev.motherboard,
+            gpuModels = prev.gpuModels,
+            ramMb = prev.ramMb,
             resolution = prev.resolution,
             refreshHz = prev.refreshHz,
             encoders = prev.encoders,
@@ -2062,6 +2101,9 @@ class MainActivity : AppCompatActivity() {
                         val probedLink = rawLink
                         val info = root.optJSONObject("info")
                         if (info != null) {
+                            val hw = root.optJSONObject("hardware")
+                            val gpus = hw?.optJSONArray("gpu_names")
+                            val gpuText = if (gpus != null) (0 until gpus.length()).joinToString("\n") { gpus.optString(it) } else ""
                             val encArr = info.optJSONArray("encoders")
                             val encList = mutableListOf<String>()
                             if (encArr != null) {
@@ -2076,6 +2118,10 @@ class MainActivity : AppCompatActivity() {
                                     macAddr = info.optString("mac_addr", cur.macAddr),
                                     osVersion = info.optString("os_version", cur.osVersion),
                                     cpuCores = info.optInt("cpu_cores", cur.cpuCores),
+                                    cpuModel = hw?.optString("cpu_model").orEmpty().ifBlank { cur.cpuModel },
+                                    motherboard = hw?.optString("motherboard").orEmpty().ifBlank { cur.motherboard },
+                                    gpuModels = gpuText.ifBlank { cur.gpuModels },
+                                    ramMb = hw?.optLong("total_ram_mb")?.takeIf { it > 0 } ?: cur.ramMb,
                                     resolution = if (w > 0 && h > 0) "${w}×${h}" else cur.resolution,
                                     refreshHz = info.optInt("refresh_hz", cur.refreshHz),
                                     encoders = encList.joinToString(" / "),

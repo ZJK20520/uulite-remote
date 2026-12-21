@@ -13,7 +13,7 @@ android {
         applicationId = "com.uulite.remote"
         minSdk = 26
         targetSdk = 34
-        val appVer = (project.findProperty("appVersion") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "3.9.30"
+        val appVer = (project.findProperty("appVersion") as String?)?.trim().takeUnless { it.isNullOrEmpty() } ?: "3.9.31"
         val verParts = appVer.split('.').map { it.toInt() }
         require(verParts.size == 3 && verParts[0] in 1..209999 && verParts.drop(1).all { it in 0..99 }) {
             "Expected major.minor.patch with minor and patch in 0..99"

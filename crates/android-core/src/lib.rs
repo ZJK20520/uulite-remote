@@ -1134,7 +1134,7 @@ pub extern "system" fn Java_com_uulite_remote_NativeBridge_nativeFetchHostInfo(
     let fallback_s = jstr(&mut env, &fallback_addr);
     let secret_s = jstr(&mut env, &room_secret);
 
-    let res: Result<(HostInfo, u64, String)> = runtime().block_on(async move {
+    let res: Result<(HostInfo, uu_proto::HostHardwareExtra, u64, String)> = runtime().block_on(async move {
         let (_ep, conn, active) = dial_first_reachable(&primary_s, &fallback_s, 2800).await?;
         let (mut send, mut recv) =
             tokio::time::timeout(Duration::from_millis(1500), conn.open_bi()).await??;
@@ -1143,22 +1143,30 @@ pub extern "system" fn Java_com_uulite_remote_NativeBridge_nativeFetchHostInfo(
         let resp: ControlMsg =
             tokio::time::timeout(Duration::from_millis(2500), read_frame(&mut recv)).await??;
         let rtt_ms = t0.elapsed().as_millis() as u64;
+        // Newer hosts append an optional hardware frame. Measure RTT before waiting for it.
+        let extra = match tokio::time::timeout(
+            Duration::from_millis(350), read_frame::<_, ControlMsg>(&mut recv),
+        ).await {
+            Ok(Ok(ControlMsg::HostHardwareExtra(extra))) => extra,
+            _ => uu_proto::HostHardwareExtra::default(),
+        };
         conn.close(0u32.into(), b"done");
         match resp {
             ControlMsg::HostInfoResp(info) => {
                 let link = uu_proto::classify_link_addr(&active).to_string();
-                Ok((info, rtt_ms, link))
+                Ok((info, extra, rtt_ms, link))
             }
             _ => anyhow::bail!("主机未返回硬件信息"),
         }
     });
 
     let json = match res {
-        Ok((info, rtt_ms, link)) => serde_json::json!({
+        Ok((info, extra, rtt_ms, link)) => serde_json::json!({
             "ok": true,
             "rtt_ms": rtt_ms,
             "link": link,
             "info": info,
+            "hardware": extra,
         })
         .to_string(),
         Err(e) => serde_json::json!({

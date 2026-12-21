@@ -40,6 +40,7 @@ enum UiEvent {
     PrivacyWallpaper { data_url: String },
     ActiveViewers(String),
     UpdateResult { json: String, manual: bool },
+    UpdateProgress(u8, Option<String>),
     IncomingDiagnostics(String),
 }
 
@@ -734,26 +735,6 @@ pub fn run(start_minimized: bool) -> Result<()> {
             }
         });
     }
-    {
-        // Separate low-priority thread for Wallpaper Engine snapshot caching so it can never delay
-        // `/ui-heartbeat` even if Wallpaper Engine or GDI is slow during screen lock/wake.
-        let wp_stop = hb_stop.clone();
-        std::thread::spawn(move || {
-            while !wp_stop.load(Ordering::Acquire) {
-                if uu_media::wallpaper::is_wallpaper_engine_running() {
-                    let cache_p = uu_media::wallpaper::default_wallpaper_cache_path();
-                    let _ = uu_media::wallpaper::write_wallpaper_snapshot(&cache_p, 1920, 1080);
-                }
-                for _ in 0..600 {
-                    if wp_stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-        });
-    }
-
     let event_loop = EventLoopBuilder::<UiEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
@@ -1164,6 +1145,26 @@ pub fn run(start_minimized: bool) -> Result<()> {
                         body: msg.body,
                     });
                 }
+                "install_update" => {
+                    static BUSY: AtomicBool = AtomicBool::new(false);
+                    if BUSY.swap(true, Ordering::AcqRel) { return; }
+                    let px = proxy.clone();
+                    let tag = msg.body;
+                    std::thread::spawn(move || {
+                        let result = tokio::runtime::Builder::new_current_thread()
+                            .enable_all().build().map_err(anyhow::Error::from)
+                            .and_then(|rt| rt.block_on(crate::updater::run(&tag, |percent| {
+                                let _ = px.send_event(UiEvent::UpdateProgress(percent, None));
+                            })));
+                        BUSY.store(false, Ordering::Release);
+                        let status = match result {
+                            Ok(true) => "安装程序已启动".to_string(),
+                            Ok(false) => "已取消安装".to_string(),
+                            Err(err) => format!("更新失败，{err}"),
+                        };
+                        let _ = px.send_event(UiEvent::UpdateProgress(0, Some(status)));
+                    });
+                }
                 "check_update" => {
                     let px = proxy.clone();
                     let manual = msg.enabled;
@@ -1567,6 +1568,10 @@ pub fn run(start_minimized: bool) -> Result<()> {
                     let _ = webview.evaluate_script(&format!(
                         "window.updateIncomingDiagnostics?.({payload});"
                     ));
+                }
+                UiEvent::UpdateProgress(percent, status) => {
+                    let msg = serde_json::json!(status);
+                    let _ = webview.evaluate_script(&format!("window.__updateProgress?.({percent},{msg});"));
                 }
                 UiEvent::UpdateResult { json, manual } => {
                     let js = format!(

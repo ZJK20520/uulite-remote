@@ -1206,7 +1206,7 @@ pub(crate) fn is_allowed_external_url(url: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn read_windows_http_proxy() -> Option<String> {
+pub(crate) fn read_windows_http_proxy() -> Option<String> {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -1251,15 +1251,15 @@ fn read_windows_http_proxy() -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn read_windows_http_proxy() -> Option<String> {
+pub(crate) fn read_windows_http_proxy() -> Option<String> {
     None
 }
 
-async fn fetch_github_release_json(api_url: &str, ua: &str) -> Result<Value, String> {
+pub(crate) async fn fetch_github_release_json(api_url: &str, ua: &str) -> Result<Value, String> {
     let mut clients: Vec<reqwest::Client> = Vec::new();
     if let Some(proxy_url) = read_windows_http_proxy() {
         if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
-            if let Ok(c) = reqwest::Client::builder()
+            if let Ok(c) = reqwest::Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none())
                 .proxy(proxy)
                 .timeout(Duration::from_secs(6))
                 .build()
@@ -1268,13 +1268,13 @@ async fn fetch_github_release_json(api_url: &str, ua: &str) -> Result<Value, Str
             }
         }
     }
-    if let Ok(c) = reqwest::Client::builder()
+    if let Ok(c) = reqwest::Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(7))
         .build()
     {
         clients.push(c);
     }
-    if let Ok(c) = reqwest::Client::builder()
+    if let Ok(c) = reqwest::Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(Duration::from_secs(7))
         .build()
@@ -1404,6 +1404,7 @@ pub(crate) async fn query_latest_github_release() -> Value {
     json!({
         "ok": true,
         "has_update": has_update,
+        "in_app": repo == DEFAULT_UPDATE_REPO && crate::updater::available(&data),
         "current_version": crate::APP_VERSION,
         "latest_version": latest_version,
         "tag_name": tag_name,

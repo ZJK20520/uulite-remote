@@ -26,6 +26,10 @@ data class PeerItem(
     val displayCount: Int = 1,
     val rttMs: Int = -1,
     val lanDiscovered: Boolean = false,
+    val cpuModel: String = "",
+    val motherboard: String = "",
+    val gpuModels: String = "",
+    val ramMb: Long = 0,
     val activeLink: String = ""
 ) {
     fun displayName(): String = alias.ifBlank { name.ifBlank { id } }

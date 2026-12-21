@@ -900,7 +900,7 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
 .preview.is-contain .preview__bg{opacity:1}
 .preview__wall{
   position:absolute;inset:0;z-index:1;
-  width:100%;height:100%;object-fit:cover;object-position:center;display:block;
+  width:100%;height:100%;object-fit:contain;object-position:center;display:block;
   pointer-events:none;animation:wallIn .28s ease-out;
 }
 .preview.is-contain .preview__wall{object-fit:contain}
@@ -1022,6 +1022,18 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
   transition:background .12s,color .12s;
 }
 .spec-hd .sp-btn:hover{background:var(--blue-soft);color:var(--blue)}
+.spec-hd .sp-sub{min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.spec-hd .sp-btn{flex:none}
+.spec-more{display:inline-flex;align-items:center;gap:3px;color:var(--blue)!important}
+.spec-more svg{width:13px;height:13px}
+.spec-more[aria-expanded=true] svg{transform:rotate(180deg)}
+.spec-details{
+  display:grid;grid-template-columns:max-content minmax(0,1fr);gap:7px 18px;
+  padding:12px 14px;font-size:12px;line-height:1.55;user-select:text;
+  border-bottom:1px solid var(--line);background:var(--card-subtle)
+}
+.spec-details span{color:var(--t3)}
+.spec-details strong{font-weight:500;white-space:pre-line;overflow-wrap:anywhere}
 .spec-grid{
   display:grid;grid-template-columns:repeat(3,1fr);
 }
@@ -1040,6 +1052,7 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
   font:600 12px/1.35 var(--mono);color:var(--t1);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;
 }
+.spec-cell .sv.full{white-space:normal;overflow-wrap:anywhere}
 .spec-cell .sv.cn{font-family:var(--font);font-weight:600}
 .enc-chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:1px}
 .enc-chip{
@@ -1047,7 +1060,7 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
   background:var(--blue-soft);color:var(--blue);
 }
 .enc-chip.hw{background:var(--green-soft);color:var(--green)}
-.spec-card.is-collapsed .spec-grid{display:none}
+.spec-card.is-collapsed .spec-grid,.spec-card.is-collapsed .spec-details,.spec-details[hidden]{display:none}
 .spec-card.is-collapsed .spec-hd{border-bottom:0}
 
 /* 快速启动（齐平 6 等分现代胶囊卡片） */
@@ -2479,6 +2492,7 @@ const state = {
   modalViewOnly: false,
   aliasPeer: null,
   specCollapsed: false,
+  specDetailsPeer: null,
   wallpapers: {},
   wallFetchedAt: {},
   hostInfos: {},
@@ -2488,6 +2502,7 @@ const state = {
   privacyWpUrl: "",
   updateInfo: null,
   updateChecking: false,
+  updateProgress: null,
   updateBannerDismissed: false,
   lang: (() => { try { return localStorage.getItem("uulite_lang") === "en" ? "en" : "zh"; } catch { return "zh"; } })(),
 };
@@ -2735,7 +2750,7 @@ function ensurePeerWallpaper(p, addr, force) {
   if (!p || !p.online || (!addr && !lan && !ipv6)) return;
   const hasWall = !!state.wallpapers[p.id];
   const last = state.wallFetchedAt[p.id] || 0;
-  const ttl = hasWall ? 300000 : 4000;
+  const ttl = hasWall ? 60000 : 8000;
   if (!force && Date.now() - last < ttl) return;
   state.wallFetchedAt[p.id] = Date.now();
   sendIpc({ action: "fetch_wallpaper", peer_id: p.id, quic_addr: addr || "", lan_addr: lan, ipv6_addr: ipv6 });
@@ -2834,6 +2849,7 @@ function formatAssetBytes(bytes) {
 function renderUpdateUI() {
   const info = state.updateInfo;
   const checking = state.updateChecking;
+  const downloading = state.updateProgress !== null;
   const verEl = $("brandVer");
   const bar = $("updateBar");
   const statusEl = $("aboutUpdateStatus");
@@ -2847,15 +2863,22 @@ function renderUpdateUI() {
   const isEn = state.lang === "en";
 
   if (chkBtn) {
-    chkBtn.disabled = checking;
+    chkBtn.disabled = checking || downloading;
     chkBtn.textContent = checking ? (isEn ? "Checking..." : "检测中...") : t("立即检测");
   }
   if (setBtn) {
-    setBtn.disabled = checking;
+    setBtn.disabled = checking || downloading;
     setBtn.textContent = checking ? (isEn ? "Checking..." : "检测中...") : t("检测更新");
   }
 
   const hasNew = !!(info && info.ok && info.has_update);
+  const quick = hasNew && info.in_app;
+  $("updateBarDl").disabled = dlBtn.disabled = checking || downloading;
+  const actionText = downloading ? (state.updateProgress < 100
+    ? (isEn ? "Downloading " : "正在下载 ") + state.updateProgress + "%"
+    : (isEn ? "Verifying…" : "校验与确认中…")) : quick ? (isEn ? "Update now" : "立即更新") : t("下载更新");
+  $("updateBarDl").textContent = actionText;
+  if (downloading) dlBtn.textContent = actionText;
   if (verEl) verEl.classList.toggle("has-update", hasNew);
 
   if (bar) {
@@ -2917,7 +2940,7 @@ function renderUpdateUI() {
     if (setDesc) {
       setDesc.textContent = isEn
         ? `Current v${CLIENT_VER} · Latest ${tag} available`
-        : `当前版本 v${CLIENT_VER} · 发现新版本 ${tag}（可点击“检测更新”下载）`;
+        : `当前版本 v${CLIENT_VER} · 发现新版本 ${tag}（点击“检测更新”查看详情）`;
     }
   } else {
     if (statusEl) {
@@ -2946,7 +2969,7 @@ function renderUpdateUI() {
   }
   if (dlBtn) {
     dlBtn.classList.toggle("hidden", !info.download_url);
-    dlBtn.textContent = info.asset_size
+    dlBtn.textContent = downloading || quick ? actionText : info.asset_size
       ? (isEn ? `Download Setup (${sz})` : `下载 Windows 安装包 (${sz})`)
       : t("下载 Windows 安装包");
   }
@@ -2956,7 +2979,7 @@ function renderUpdateUI() {
 }
 
 function checkForUpdates(manual) {
-  if (state.updateChecking) return;
+  if (state.updateChecking || state.updateProgress !== null) return;
   state.updateChecking = true;
   if (manual) state.updateBannerDismissed = false;
   renderUpdateUI();
@@ -2972,7 +2995,7 @@ window.__onUpdateResult = function(res, manual) {
     toast((res && res.error) || "检测更新失败，请检查网络连接", "warn");
   } else if (res.has_update) {
     const tag = res.tag_name || ("v" + res.latest_version);
-    toast(state.lang === "en" ? `New release ${tag} available` : `发现新版本 ${tag}，可点击下载安装包`, "ok");
+    toast(state.lang === "en" ? `New release ${tag} available` : `发现新版本 ${tag}，可在软件内更新`, "ok");
   } else {
     toast(state.lang === "en" ? `Already on latest v${CLIENT_VER}` : `当前已是最新版本 v${CLIENT_VER}`, "ok");
   }
@@ -2995,12 +3018,23 @@ if ($("setCheckUpdateBtn")) {
   };
 }
 if ($("aboutCheckUpdateBtn")) $("aboutCheckUpdateBtn").onclick = () => checkForUpdates(true);
-if ($("aboutDownloadBtn")) {
-  $("aboutDownloadBtn").onclick = () => {
-    const url = state.updateInfo && state.updateInfo.download_url;
-    if (url) sendIpc({ action: "open_url", body: url });
-  };
+window.__updateProgress = function(percent, result) {
+  state.updateProgress = result == null ? percent : null;
+  renderUpdateUI();
+  if (result) toast(result, result.startsWith("更新失败") ? "warn" : "info");
+};
+function startUpdate() {
+  const info = state.updateInfo;
+  if (!info || state.updateChecking || state.updateProgress !== null) return;
+  if (info.has_update && info.in_app) {
+    window.__updateProgress(0, null);
+    sendIpc({action:"install_update",body:info.tag_name});
+  } else {
+    const url = info.download_url || info.release_url;
+    if (url) sendIpc({action:"open_url",body:url});
+  }
 }
+$("aboutDownloadBtn").onclick = startUpdate;
 if ($("aboutReleaseBtn")) {
   $("aboutReleaseBtn").onclick = () => {
     const url = (state.updateInfo && state.updateInfo.release_url) || "https://github.com/ZJK20520/uulite-remote/releases";
@@ -3013,12 +3047,7 @@ if ($("updateBarView")) {
     renderUpdateUI();
   };
 }
-if ($("updateBarDl")) {
-  $("updateBarDl").onclick = () => {
-    const url = state.updateInfo && (state.updateInfo.download_url || state.updateInfo.release_url);
-    if (url) sendIpc({ action: "open_url", body: url });
-  };
-}
+$("updateBarDl").onclick = startUpdate;
 if ($("updateBarClose")) {
   $("updateBarClose").onclick = () => {
     state.updateBannerDismissed = true;
@@ -3404,6 +3433,36 @@ function fmtEncLabel(e) {
 }
 
 /* Device detail rendering */
+function shortCpu(raw) {
+  return String(raw || "").replace(/\((?:R|TM)\)/gi, "")
+    .replace(/^\d+(?:st|nd|rd|th) Gen\s+/i, "")
+    .replace(/\s+@\s*[\d.]+\s*GHz.*$/i, "")
+    .replace(/\s+(?:\d+[- ]Core\s+)?(?:Processor|CPU)\s*$/i, "")
+    .replace(/\s+CPU\s+/i," ").replace(/\s+/g, " ").trim();
+}
+function shortBoard(raw) {
+  return String(raw || "").trim()
+    .replace(/^Micro[- ]Star International(?:\s+Co\.?,?\s*Ltd\.?)?\s+/i,"MSI ")
+    .replace(/^ASUSTeK COMPUTER INC\.?\s+/i,"ASUS ")
+    .replace(/^Gigabyte Technology Co\.?,?\s*Ltd\.?\s+/i,"GIGABYTE ")
+    .replace(/^ASRock Inc\.?\s+/i,"ASRock ")
+    .replace(/^(MSI|ASUS|GIGABYTE|ASRock)\s+\1\s+/i, "$1 ")
+    .replace(/\s+\(MS-[A-Z0-9]+\)$/i,"");
+}
+function hardwareRows(hi, gpuList, ram, os) {
+  const en = state.lang === "en";
+  const screens = (hi.displays || []).map((m,i) => [
+    m.primary ? (en ? "Primary" : "主屏") : (m.name || "#"+(i+1)),
+    String(m.width)+"×"+m.height, m.adapter, m.is_virtual ? "VDD" : ""
+  ].filter(Boolean).join(" · ")).join("\n");
+  return [
+    ["CPU", [hi.cpu_model, hi.cpu_cores ? hi.cpu_cores+(en ? " logical processors" : " 个逻辑处理器") : ""].filter(Boolean).join(" · ")],
+    [t("主板型号"), hi.motherboard], ["GPU", gpuList.join("\n")],
+    [t("总内存 (RAM)"), ram], [t("远端显示 / 多屏"), screens],
+    [t("操作系统 / 能力"), os], [en ? "Capture" : "采集模式", hi.capture_mode],
+    [t("远端可用编码器"), (hi.encoders || []).join(" · ")]
+  ].filter(([,v]) => v && v !== "--").map(([k,v]) => `<span>${esc(k)}</span><strong>${esc(v)}</strong>`).join("");
+}
 let deviceSig = "";
 function renderDevice() {
   const pane = $("devicePane");
@@ -3441,7 +3500,7 @@ function renderDevice() {
   const hasAlias = dispName !== (p.name || p.id);
   const wallUrl = p.online ? (state.wallpapers[p.id] || "") : "";
   const hi = p.online ? (state.hostInfos[p.id] || null) : null;
-  if (p.online && (addr || lanAddr)) {
+  if (p.online && (addr || lanAddr || p.ipv6_addr)) {
     ensurePeerWallpaper(p, addr, false);
     ensurePeerHostInfo(p, addr, false);
   }
@@ -3522,9 +3581,7 @@ function renderDevice() {
   const featShort = hi
     ? [hi.has_audio ? "WASAPI 音频" : "", hi.has_vdd ? "虚拟屏" : "", hi.has_vigem ? "ViGEm 手柄" : "", hi.pin_required ? "密码锁" : ""].filter(Boolean).join(" · ") || "基础模式"
     : "--";
-  const cpuSummary = hi
-    ? (hi.cpu_model ? `${hi.cpu_model} (${hi.cpu_cores}核)` : `${hi.cpu_cores} 核处理器`)
-    : "--";
+  const cpuSummary = hi ? (shortCpu(hi.cpu_model) || (hi.cpu_cores ? hi.cpu_cores + (state.lang === "en" ? " threads" : " 线程") : "--")) : "--";
   const fallbackAdapters = hi && hi.displays && hi.displays.length
     ? [...new Set(hi.displays.map(x => x.adapter).filter(Boolean))]
     : [];
@@ -3533,7 +3590,7 @@ function renderDevice() {
   const ramSummary = hi && hi.total_ram_mb > 0
     ? `${Math.round(hi.total_ram_mb / 1024)} GB (${hi.total_ram_mb} MB)`
     : "--";
-  const boardSummary = hi && hi.motherboard ? hi.motherboard : "--";
+  const boardSummary = shortBoard(hi && hi.motherboard) || "--";
   const osFeatSummary = hi ? `${hi.os_version}${featShort && featShort !== "--" ? " · " + featShort : ""}` : "--";
   const specHeadSub = hi
     ? `${gpuList[0] ? gpuList[0] + " · " : ""}${hi.width}×${hi.height} @ ${hi.refresh_hz}Hz`
@@ -3614,12 +3671,14 @@ function renderDevice() {
         ${ico("cpu")}
         <span>${esc(t("远端硬件与链路参数"))}</span>
         <span class="sp-sub" title="${esc(specHeadSub)}">${esc(specHeadSub)}</span>
+        ${hi ? `<button type="button" class="sp-btn spec-more" id="specToggle" aria-expanded="${state.specDetailsPeer === p.id}" aria-controls="specDetails">${state.lang === "en" ? "Details" : "详细配置"}${ico("chev")}</button>` : ""}
         <button class="sp-btn" id="btnProbeNow" title="重新测速、硬件配置与壁纸抓取">${esc(t("刷新"))}</button>
       </div>
+      ${hi ? `<div class="spec-details" id="specDetails" ${state.specDetailsPeer === p.id ? "" : "hidden"}>${hardwareRows(hi,gpuList,ramSummary,osFeatSummary)}</div>` : ""}
       <div class="spec-grid">
         <div class="spec-cell">
           <span class="sk">${esc(t("处理器 (CPU)"))}</span>
-          <span class="sv cn" title="${esc(cpuSummary)}">${esc(cpuSummary)}</span>
+          <span class="sv cn full" title="${esc(hi && hi.cpu_model)}">${esc(cpuSummary)}</span>
         </div>
         <div class="spec-cell">
           <span class="sk">${esc(t("显卡 (GPU)"))}</span>
@@ -3631,7 +3690,7 @@ function renderDevice() {
         </div>
         <div class="spec-cell">
           <span class="sk">${esc(t("主板型号"))}</span>
-          <span class="sv cn" title="${esc(boardSummary)}">${esc(boardSummary)}</span>
+          <span class="sv cn full" title="${esc(hi && hi.motherboard)}">${esc(boardSummary)}</span>
         </div>
         <div class="spec-cell">
           <span class="sk">${esc(t("远端显示 / 多屏"))}</span>
@@ -3676,6 +3735,16 @@ function renderDevice() {
   if (pfTag) pfTag.onclick = () => openMoveFolderModal(p);
   $("btnFav").onclick = () => toggleFav(p);
   $("btnCopyCode").onclick = () => copyText(code || p.id, "已复制设备码");
+  if ($("specToggle")) $("specToggle").onclick = e => {
+    e.stopPropagation();
+    const expand = state.specCollapsed || state.specDetailsPeer !== p.id;
+    state.specCollapsed = false;
+    state.specDetailsPeer = expand ? p.id : null;
+    $("specCard").classList.remove("is-collapsed");
+    $("specDetails").hidden = !expand;
+    $("specToggle").setAttribute("aria-expanded", String(expand));
+    if (expand) $("specDetails").scrollIntoView({block:"nearest"});
+  };
   $("specHead").onclick = (e) => {
     if (e.target.id === "btnProbeNow") return;
     state.specCollapsed = !state.specCollapsed;
@@ -3683,7 +3752,7 @@ function renderDevice() {
   };
   $("btnProbeNow").onclick = (e) => {
     e.stopPropagation();
-    if (!p.online || !addr) { toast("设备不在线", "warn"); return; }
+    if (!p.online || !(addr || lanAddr || p.ipv6_addr)) { toast("设备不在线", "warn"); return; }
     ensurePeerHostInfo(p, addr, true);
     ensurePeerWallpaper(p, addr, true);
     toast("正在重新探测远端硬件、壁纸与延迟...", "info");
@@ -3695,9 +3764,8 @@ function renderDevice() {
     const syncWallFit = () => {
       if (!wImg.naturalWidth || !wImg.naturalHeight) return;
       const ratio = wImg.naturalWidth / wImg.naturalHeight;
-      // Normal desktop ratios (4:3, 16:10, 16:9, 21:9) fill the 16:9 card crisply edge-to-edge;
-      // only portrait/square (<1.25) or extreme multi-monitor (>2.45) use contain + ambient blur.
-      pBox.classList.toggle("is-contain", ratio < 1.25 || ratio > 2.45);
+      // Preserve all monitors, including non-16:9 and stacked layouts.
+      pBox.classList.toggle("is-contain", Math.abs(ratio - pBox.clientWidth / Math.max(pBox.clientHeight, 1)) > 0.01);
     };
     wImg.onload = syncWallFit;
     if (wImg.complete) syncWallFit();

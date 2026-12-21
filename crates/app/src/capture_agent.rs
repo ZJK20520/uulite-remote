@@ -406,6 +406,7 @@ pub async fn run_capture_agent(
     want_height: u32,
     fps: u32,
     kbps: u32,
+    probe_wan: bool,
     prefer_codec: VideoCodec,
     view_only: bool,
     client_name: String,
@@ -1099,6 +1100,10 @@ pub async fn run_capture_agent(
         } else {
             fps.clamp(15, 144)
         };
+        target_kbps = uu_net::video_rate::startup_kbps(
+            target_kbps, eff_fps, probe_wan,
+            matches!(pipe.backend(), EncoderBackend::Nvenc | EncoderBackend::Amf),
+        );
         let mut cur_quality_mode: u8 = 0;
         let mut paced_fps = clarity_paced_fps(
             eff_fps,
@@ -1126,7 +1131,7 @@ pub async fn run_capture_agent(
             pipe.is_zero_copy_gpu(),
             eff_fps,
             paced_fps,
-            init_bitrate_bps / 1000
+            applied_enc_bps / 1000
         );
 
         // Immediately notify host with real desktop geometry & active encoder backend.
@@ -1706,6 +1711,7 @@ pub fn spawn_in_user_session(
     height: u32,
     fps: u32,
     kbps: u32,
+    probe_wan: bool,
     prefer_codec: VideoCodec,
     view_only: bool,
     client_name: &str,
@@ -1727,6 +1733,7 @@ pub fn spawn_in_user_session(
             height,
             fps,
             kbps,
+            probe_wan,
             codec_arg,
             view_only,
             &safe_client,
@@ -1754,6 +1761,9 @@ pub fn spawn_in_user_session(
             "--client-name",
             &safe_client,
         ]);
+        if probe_wan {
+            cmd.arg("--probe-wan");
+        }
         if view_only {
             cmd.arg("--view-only");
         }
@@ -1772,6 +1782,7 @@ fn win_spawn(
     height: u32,
     fps: u32,
     kbps: u32,
+    probe_wan: bool,
     codec_arg: &str,
     view_only: bool,
     client_name: &str,
@@ -1995,6 +2006,7 @@ fn win_spawn(
         si.lpDesktop = desktop.as_mut_ptr();
 
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let probe_flag = if probe_wan { " --probe-wan" } else { "" };
         let vo_flag = if view_only { " --view-only" } else { "" };
         let cn_flag = if client_name.is_empty() {
             String::new()
@@ -2002,7 +2014,7 @@ fn win_spawn(
             format!(" --client-name \"{client_name}\"")
         };
         let cmdline = format!(
-            "\"{bin}\" --capture-agent --port {port} --secret \"{token}\" --width {width} --height {height} --fps {fps} --kbps {kbps} --codec {codec_arg}{vo_flag}{cn_flag}"
+            "\"{bin}\" --capture-agent --port {port} --secret \"{token}\" --width {width} --height {height} --fps {fps} --kbps {kbps} --codec {codec_arg}{probe_flag}{vo_flag}{cn_flag}"
         );
         let mut cmd_wide = to_wide(&cmdline);
 
@@ -2196,6 +2208,13 @@ pub fn run_wallpaper_snapshot_in_user_session(wait_ms: u64) -> bool {
         let Ok(_g) = LOCK.lock() else {
             return false;
         };
+        // Multiple address probes can race. Recheck under the lock before spawning.
+        if uu_media::wallpaper::read_cached_wallpaper_jpeg(
+            &uu_media::wallpaper::default_wallpaper_cache_path(),
+            std::time::Duration::from_secs(5),
+        ).is_some() {
+            return true;
+        }
         snapshot_wallpaper_in_user_session(wait_ms)
     }
     #[cfg(not(windows))]

@@ -29,6 +29,9 @@ fn format_build_tag_utc8() -> String {
 }
 
 fn main() {
+    // Refresh the visible build timestamp for same-version preview updates.
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=../media/src");
     println!("cargo:rerun-if-changed=assets/uulite.ico");
     println!("cargo:rerun-if-changed=assets/uulite.rc");
     println!("cargo:rerun-if-changed=../../Cargo.toml");

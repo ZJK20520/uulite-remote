@@ -1,17 +1,7 @@
 //! Lightweight Windows desktop wallpaper reader & thumbnail encoder.
 //!
-//! Capture priority:
-//! 1. If Wallpaper Engine (`wallpaper64.exe` / `wallpaper32.exe` / `webwallpaper32.exe`)
-//!    is currently running:
-//!    a) Try capturing its live rendered desktop window via `PrintWindow(PW_RENDERFULLCONTENT)`
-//!       (Session 1 interactive mode, gives real-time 16:9 frame).
-//!    b) Fall back to reading `<wallpaper_engine_dir>\config.json` -> active monitor wallpaper
-//!       -> `project.json` preview (`preview.jpg` / `preview.png` / `preview.gif`) or direct
-//!       image file (works identically in Session 0 Windows Service AND Session 1!).
-//! 2. Otherwise (or if Wallpaper Engine capture fails), fall back to the native Windows
-//!    desktop wallpaper (`TranscodedWallpaper` / Windows built-in wallpapers).
-//!
-//! Produces a crisp, aspect-preserving JPEG thumbnail (~25-45 KB) for device cards.
+//! Prefer live, icon-free wallpaper surfaces across all monitors. Never use a
+//! screen capture or Workshop cover art as a substitute for the desktop.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -28,12 +18,12 @@ const MAX_WE_PKG_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 const THUMB_JPEG_QUALITY: u8 = 92;
 
 /// Shared path where Session-1 live wallpaper snapshots are cached for Session-0 service reads.
-/// v2 invalidates stale pre-v3.9.6 caches that could contain Win11 desktop icons or DPI crops.
+/// v3 excludes legacy Workshop previews and primary-only crops.
 pub fn default_wallpaper_cache_path() -> PathBuf {
     if cfg!(windows) {
-        PathBuf::from(r"C:\ProgramData\UULite\wallpaper_cache_v2.jpg")
+        PathBuf::from(r"C:\ProgramData\UULite\wallpaper_cache_v3.jpg")
     } else {
-        std::env::temp_dir().join("uulite_wallpaper_cache_v2.jpg")
+        std::env::temp_dir().join("uulite_wallpaper_cache_v3.jpg")
     }
 }
 
@@ -373,111 +363,6 @@ pub fn extract_we_wallpaper_paths_from_config_json(
     }
 
     files
-}
-
-/// Resolves ordered candidate image paths (preview.jpg / preview.png / preview.gif or direct image)
-/// for a Wallpaper Engine wallpaper file entry from `config.json`.
-fn resolve_we_preview_candidates(raw_wp_path: &str, we_install_dir: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    let mut push_unique = |p: PathBuf| {
-        if !out.iter().any(|existing| existing == &p) {
-            out.push(p);
-        }
-    };
-
-    let p = {
-        let candidate = PathBuf::from(raw_wp_path);
-        if candidate.is_absolute() {
-            candidate
-        } else {
-            we_install_dir.join(candidate)
-        }
-    };
-
-    if p.is_file() && is_image_ext(&p) {
-        push_unique(p.clone());
-    }
-
-    let wp_dir = if p.is_dir() {
-        Some(p.as_path())
-    } else {
-        p.parent()
-    };
-
-    if let Some(dir) = wp_dir {
-        let project_json = dir.join("project.json");
-        let mut preview_cand: Option<PathBuf> = None;
-        if let Ok(txt) = std::fs::read_to_string(&project_json) {
-            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                // Prefer full-resolution image `file` BEFORE tiny 483x483 Workshop `preview.jpg`!
-                if let Some(file) = v.get("file").and_then(|x| x.as_str()) {
-                    let file = file.trim();
-                    if !file.is_empty() {
-                        let cand = dir.join(file);
-                        if cand.is_file() && is_image_ext(&cand) {
-                            push_unique(cand);
-                        }
-                    }
-                }
-                if let Some(prev) = v.get("preview").and_then(|x| x.as_str()) {
-                    let prev = prev.trim();
-                    if !prev.is_empty() {
-                        let cand = dir.join(prev);
-                        if cand.is_file() {
-                            preview_cand = Some(cand);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Scan Workshop directory for high-resolution image assets (larger than typical small preview.jpg).
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            let mut large_imgs: Vec<(u64, PathBuf)> = Vec::new();
-            for ent in entries.flatten() {
-                let path = ent.path();
-                if !path.is_file() || !is_image_ext(&path) {
-                    continue;
-                }
-                let fname = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if fname.starts_with("preview.") {
-                    continue;
-                }
-                if let Ok(meta) = ent.metadata() {
-                    if meta.len() >= 120 * 1024 && meta.len() <= MAX_WALLPAPER_FILE_BYTES {
-                        large_imgs.push((meta.len(), path));
-                    }
-                }
-            }
-            large_imgs.sort_by(|a, b| b.0.cmp(&a.0));
-            for (_, p) in large_imgs.into_iter().take(2) {
-                push_unique(p);
-            }
-        }
-
-        if let Some(prev) = preview_cand {
-            push_unique(prev);
-        }
-
-        for name in [
-            "preview.jpg",
-            "preview.jpeg",
-            "preview.png",
-            "preview.gif",
-            "preview.bmp",
-        ] {
-            let cand = dir.join(name);
-            if cand.is_file() {
-                push_unique(cand);
-            }
-        }
-    }
-
-    out
 }
 
 fn read_u32_le(buf: &[u8], off: &mut usize) -> Option<u32> {
@@ -1309,6 +1194,19 @@ pub(crate) struct RectI32 {
     pub bottom: i32,
 }
 
+fn desktop_bounds(mut rects: impl Iterator<Item = RectI32>) -> Option<RectI32> {
+    let mut b = rects.next()?;
+    for r in rects {
+        b.left = b.left.min(r.left);
+        b.top = b.top.min(r.top);
+        b.right = b.right.max(r.right);
+        b.bottom = b.bottom.max(r.bottom);
+    }
+    let w = b.right.checked_sub(b.left)?;
+    let h = b.bottom.checked_sub(b.top)?;
+    (w > 0 && h > 0 && w <= 16384 && h <= 16384 && i64::from(w) * i64::from(h) <= 32 * 1024 * 1024).then_some(b)
+}
+
 /// Computes the `(cx, cy, cw, ch)` crop rectangle within `parent_rc` that extracts
 /// the Wallpaper Engine window `we_rc`, automatically clamping to `primary_mon_rc`
 /// when Wallpaper Engine is in multi-monitor "Stretch" mode and correctly translating
@@ -1371,11 +1269,11 @@ mod win_wallpaper {
     use std::sync::{Mutex, OnceLock};
 
     use windows::core::{GUID, PCSTR, PCWSTR, PROPVARIANT, PWSTR};
-    use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DeleteDC,
-        DeleteObject, DIB_RGB_COLORS, GetDC, GetMonitorInfoW, HGDIOBJ, MonitorFromPoint,
-        ReleaseDC, SelectObject, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+        DeleteObject, DIB_RGB_COLORS, GetDC, HGDIOBJ,
+        ReleaseDC, SelectObject,
     };
     use windows::Win32::Media::MediaFoundation::{
         IMFAttributes, IMFSourceReader, MFCreateAttributes, MFCreateMediaType,
@@ -1398,7 +1296,7 @@ mod win_wallpaper {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, EnumWindows, GetClassNameW, GetWindowRect, GetWindowThreadProcessId,
+        EnumChildWindows, EnumWindows, GetClassNameW, GetParent, GetWindowRect, GetWindowThreadProcessId,
         IsWindowVisible, SendMessageTimeoutW, SMTO_ABORTIFHUNG,
     };
 
@@ -1425,29 +1323,6 @@ mod win_wallpaper {
                 unsafe {
                     let _ = SetThreadDpiAwarenessContext(self.prev);
                 }
-            }
-        }
-    }
-
-    fn primary_monitor_rect() -> Option<RectI32> {
-        unsafe {
-            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            if hmon.is_invalid() {
-                return None;
-            }
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                Some(RectI32 {
-                    left: mi.rcMonitor.left,
-                    top: mi.rcMonitor.top,
-                    right: mi.rcMonitor.right,
-                    bottom: mi.rcMonitor.bottom,
-                })
-            } else {
-                None
             }
         }
     }
@@ -1751,72 +1626,44 @@ mod win_wallpaper {
 
     struct WeWindowSearch<'a> {
         pids: &'a [u32],
-        best: Option<(HWND, HWND, RECT, bool, u64)>,
+        windows: Vec<(HWND, HWND, RectI32)>,
     }
 
-    fn record_if_we_window(hwnd: HWND, parent: HWND, ctx: &mut WeWindowSearch<'_>) {
-        unsafe {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == 0 || !ctx.pids.contains(&pid) {
-                return;
-            }
-            if !IsWindowVisible(hwnd).as_bool() {
-                return;
-            }
-            let mut rc = RECT::default();
-            if GetWindowRect(hwnd, &mut rc).is_err() {
-                return;
-            }
-            let w = rc.right - rc.left;
-            let h = rc.bottom - rc.top;
-            if w < 400 || h < 300 || w > 16384 || h > 16384 {
-                return;
-            }
-            let covers_primary = rc.left <= 0 && rc.right > 0 && rc.top <= 0 && rc.bottom > 0;
-            let area = (w as u64) * (h as u64);
-            let replace = match ctx.best {
-                None => true,
-                Some((_, _, _, best_primary, best_area)) => {
-                    (covers_primary && !best_primary)
-                        || (covers_primary == best_primary && area > best_area)
-                }
-            };
-            if replace {
-                ctx.best = Some((hwnd, parent, rc, covers_primary, area));
-            }
-        }
+    fn shell_layer(hwnd: HWND) -> bool {
+        let mut class = [0u16; 64];
+        let n = unsafe { GetClassNameW(hwnd, &mut class) };
+        matches!(String::from_utf16_lossy(&class[..n as usize]).as_str(), "WorkerW" | "Progman")
     }
 
-    struct ChildEnumCtx<'a, 'b> {
-        parent: HWND,
-        search: &'a mut WeWindowSearch<'b>,
+    fn bounds(hwnd: HWND) -> Option<RectI32> {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut r).ok()? };
+        Some(RectI32 { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
     }
 
     unsafe extern "system" fn enum_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let c = &mut *(lparam.0 as *mut ChildEnumCtx<'_, '_>);
-        record_if_we_window(hwnd, c.parent, c.search);
+        let ctx = &mut *(lparam.0 as *mut WeWindowSearch<'_>);
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if ctx.pids.contains(&pid) && IsWindowVisible(hwnd).as_bool() {
+            // EnumChildWindows walks all descendants. On Windows 11 the
+            // wallpaper's direct parent is WorkerW *inside* Progman. Printing
+            // the top-level ancestor would also include the icon list.
+            if let (Ok(parent), Some(rect)) = (GetParent(hwnd), bounds(hwnd)) {
+                if shell_layer(parent) && rect.right - rect.left >= 320
+                    && rect.bottom - rect.top >= 240 && ctx.windows.len() < 32
+                    && !ctx.windows.iter().any(|(_, _, other)| *other == rect)
+                {
+                    ctx.windows.push((hwnd, parent, rect));
+                }
+            }
+        }
         BOOL(1)
     }
 
     unsafe extern "system" fn enum_top_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = &mut *(lparam.0 as *mut WeWindowSearch<'_>);
-        record_if_we_window(hwnd, HWND::default(), ctx);
-        let mut cls = [0u16; 64];
-        let n = GetClassNameW(hwnd, &mut cls);
-        if n > 0 {
-            let name = String::from_utf16_lossy(&cls[..n as usize]);
-            if name == "Progman" || name == "WorkerW" {
-                let mut child_ctx = ChildEnumCtx {
-                    parent: hwnd,
-                    search: ctx,
-                };
-                let _ = EnumChildWindows(
-                    hwnd,
-                    Some(enum_child_proc),
-                    LPARAM((&mut child_ctx as *mut ChildEnumCtx<'_, '_>) as isize),
-                );
-            }
+        if shell_layer(hwnd) {
+            let _ = EnumChildWindows(hwnd, Some(enum_child_proc), lparam);
         }
         BOOL(1)
     }
@@ -1839,6 +1686,10 @@ mod win_wallpaper {
         w: i32,
         h: i32,
     ) -> Option<Vec<u8>> {
+        if !(1..=16384).contains(&w) || !(1..=16384).contains(&h)
+            || i64::from(w) * i64::from(h) > 32 * 1024 * 1024 {
+            return None;
+        }
         let uw = w as usize;
         let uh = h as usize;
         let screen_dc = GetDC(HWND::default());
@@ -1929,89 +1780,54 @@ mod win_wallpaper {
         Some(rgb)
     }
 
-    /// Captures the live rendered Wallpaper Engine window (Session 1 interactive) using
-    /// `PER_MONITOR_AWARE_V2` physical coordinates so high-DPI displays (125%/150%/175%/200%)
-    /// are NEVER clipped to the top-left corner.
-    ///
-    /// When `allow_icons` is `false`, refuses to capture a `Progman` parent that contains a
-    /// visible `SHELLDLL_DefView` with desktop icons (Win11 24H2/25H2 `26100`/`26300`), so
-    /// callers cleanly fall back to icon-free Workshop previews instead of baking desktop icons
-    /// onto the wallpaper card. On Win10 / Win11 <= 23H2 (separate `WorkerW`) or when desktop
-    /// icons are hidden/empty, captures the full-res live composited frame icon-free!
-    pub fn try_capture_we_live_window(
-        pids: &[u32],
-        max_w: u32,
-        max_h: u32,
-        allow_icons: bool,
-    ) -> Option<Vec<u8>> {
+    pub fn try_capture_we_live_window(pids: &[u32], max_w: u32, max_h: u32) -> Option<Vec<u8>> {
         let _dpi_scope = PerMonitorDpiScope::enter();
-        let print_window = resolve_print_window()?;
-        let mut ctx = WeWindowSearch { pids, best: None };
+        let print = resolve_print_window()?;
+        let mut ctx = WeWindowSearch { pids, windows: Vec::new() };
         unsafe {
-            let _ = EnumWindows(
-                Some(enum_top_proc),
-                LPARAM((&mut ctx as *mut WeWindowSearch<'_>) as isize),
-            );
+            let _ = EnumWindows(Some(enum_top_proc), LPARAM((&mut ctx as *mut WeWindowSearch<'_>) as isize));
         }
-        let (hwnd, parent, we_rc, _, _) = ctx.best?;
-        let w = we_rc.right - we_rc.left;
-        let h = we_rc.bottom - we_rc.top;
-        let uw = w as usize;
-        let uh = h as usize;
-        let primary_mon = primary_monitor_rect();
-        let we_rect_i32 = RectI32 {
-            left: we_rc.left,
-            top: we_rc.top,
-            right: we_rc.right,
-            bottom: we_rc.bottom,
-        };
-
-        unsafe {
-            // 1. Direct PrintWindow on the Wallpaper Engine window (icon-free for Web/GDI/CEF)
-            if let Some(bgra) = capture_hwnd_bgra(print_window, hwnd, w, h) {
-                let (cx, cy, cw, ch) =
-                    compute_monitor_crop_rect(we_rect_i32, we_rect_i32, primary_mon)
-                        .unwrap_or((0, 0, uw, uh));
-                if let Some(rgb) = bgra_crop_to_rgb(&bgra, uw, uh, cx, cy, cw, ch) {
-                    return resize_rgb_to_jpeg(&rgb, cw, ch, max_w, max_h);
-                }
+        let layout = desktop_bounds(ctx.windows.iter().map(|w| w.2))?;
+        let width = (layout.right - layout.left) as usize;
+        let height = (layout.bottom - layout.top) as usize;
+        let mut canvas = vec![0; width * height * 3];
+        // A shared WorkerW contains the composited DX11 frames. Copy only
+        // verified wallpaper rectangles, leaving gaps between monitors empty.
+        ctx.windows.sort_by_key(|w| w.1.0 as usize);
+        let mut last_parent = HWND::default();
+        let mut layer = None;
+        let mut painted = 0;
+        for (child, parent, rect) in ctx.windows {
+            if last_parent != parent {
+                last_parent = parent;
+                layer = bounds(parent).and_then(|r| {
+                    if parent_has_visible_desktop_icons(parent) { return None; }
+                    let pixels = unsafe { capture_hwnd_bgra(print, parent, r.right - r.left, r.bottom - r.top) }?;
+                    Some((r, pixels))
+                });
             }
-
-            // 2. DX11 flip-model child (`WPEDesktopDX11Window`) returns black via PrintWindow,
-            //    whereas its top-level parent `WorkerW` (Win10/Win11<=23H2, icon-free) or
-            //    `Progman` (Win11 24H2+, may include SHELLDLL_DefView icons) renders the live DX11 desktop!
-            if !parent.0.is_null() {
-                if !allow_icons && parent_has_visible_desktop_icons(parent) {
-                    tracing::debug!(
-                        "wallpaper: skipping Progman PrintWindow because visible SHELLDLL_DefView icons would pollute wallpaper"
-                    );
-                    return None;
-                }
-                let mut prc = RECT::default();
-                if GetWindowRect(parent, &mut prc).is_ok() {
-                    let pw = prc.right - prc.left;
-                    let ph = prc.bottom - prc.top;
-                    let parent_rect_i32 = RectI32 {
-                        left: prc.left,
-                        top: prc.top,
-                        right: prc.right,
-                        bottom: prc.bottom,
-                    };
-                    if let Some((cx, cy, cw, ch)) =
-                        compute_monitor_crop_rect(parent_rect_i32, we_rect_i32, primary_mon)
-                    {
-                        if let Some(p_bgra) = capture_hwnd_bgra(print_window, parent, pw, ph) {
-                            if let Some(rgb) =
-                                bgra_crop_to_rgb(&p_bgra, pw as usize, ph as usize, cx, cy, cw, ch)
-                            {
-                                return resize_rgb_to_jpeg(&rgb, cw, ch, max_w, max_h);
-                            }
-                        }
-                    }
-                }
+            let w = (rect.right - rect.left) as usize;
+            let h = (rect.bottom - rect.top) as usize;
+            let rgb = layer.as_ref().and_then(|(r, pixels)| {
+                let (x, y, cw, ch) = compute_monitor_crop_rect(*r, rect, None)?;
+                if (cw, ch) != (w, h) { return None; }
+                bgra_crop_to_rgb(pixels, (r.right - r.left) as usize, (r.bottom - r.top) as usize, x, y, w, h)
+            }).or_else(|| {
+                let pixels = unsafe { capture_hwnd_bgra(print, child, w as i32, h as i32) }?;
+                bgra_crop_to_rgb(&pixels, w, h, 0, 0, w, h)
+            });
+            let Some(rgb) = rgb else { continue };
+            let x = (rect.left - layout.left) as usize;
+            let y = (rect.top - layout.top) as usize;
+            for row in 0..h {
+                let offset = ((row + y) * width + x) * 3;
+                canvas[offset..offset + w * 3].copy_from_slice(&rgb[row * w * 3..(row + 1) * w * 3]);
             }
+            painted += 1;
         }
-        None
+        if painted == 0 { return None; }
+        tracing::debug!(width, height, painted, "wallpaper: captured live wallpaper layers");
+        resize_rgb_to_jpeg(&canvas, width, height, max_w, max_h)
     }
 
     // ---- Dynamic GDI+ image decoder (PNG / GIF frame 0 / BMP / TIFF / JPEG) ----
@@ -2359,7 +2175,7 @@ fn read_wallpaper_engine_highres_from_dirs(
         };
         let wp_files =
             extract_we_wallpaper_paths_from_config_json(&cfg_str, pref_user.as_deref());
-        for wp_file in wp_files {
+        for wp_file in wp_files.into_iter().take(1) {
             let p = {
                 let c = PathBuf::from(&wp_file);
                 if c.is_absolute() {
@@ -2450,56 +2266,11 @@ fn read_wallpaper_engine_highres_from_dirs(
     None
 }
 
-/// Attempts to capture the active Wallpaper Engine wallpaper when Wallpaper Engine is running.
-/// Priority (100% icon-free across Tiers 1–3!):
-/// 1. Crisp native full-res asset (`scene.pkg` `.tex`, Video frame via Media Foundation, or full-res image — Session 0/1)
-/// 2. Live rendered Wallpaper Engine desktop window via Per-Monitor DPI V2 (`allow_icons = false`:
-///    Win10/Win11<=23H2 separate `WorkerW`, Web/CEF direct child, or Win11 with hidden/empty desktop icons)
-/// 3. Workshop directory icon-free preview (`preview.jpg` / `preview.png` / `preview.gif`)
-/// 4. Last resort (only if zero Workshop assets/previews exist): live capture with icons allowed
 #[cfg(windows)]
 fn read_wallpaper_engine_jpeg(max_w: u32, max_h: u32) -> Option<Vec<u8>> {
     let we = win_wallpaper::detect_running_wallpaper_engine()?;
-
-    // Tier 1: Native full-res asset (`scene.pkg` `.tex`, Media Foundation video frame, or image) — zero icons, crystal clear!
-    if let Some(asset_thumb) =
-        read_wallpaper_engine_highres_from_dirs(&we.install_dirs, max_w, max_h)
-    {
-        return Some(asset_thumb);
-    }
-
-    // Tier 2: Icon-free live rendered desktop window capture (Session 1 interactive; handles Puppet/Web/Shader on Win10 & hidden-icon Win11).
-    if let Some(live_thumb) =
-        win_wallpaper::try_capture_we_live_window(&we.pids, max_w, max_h, false)
-    {
-        tracing::debug!("wallpaper: captured icon-free live Wallpaper Engine frame");
-        return Some(live_thumb);
-    }
-
-    // Tier 3: Wallpaper Engine project preview fallback (`preview.jpg` / `preview.png` / `preview.gif` — icon-free!).
-    let pref_user = std::env::var("USERNAME").ok();
-    for dir in &we.install_dirs {
-        let cfg_path = dir.join("config.json");
-        let Ok(cfg_str) = std::fs::read_to_string(&cfg_path) else {
-            continue;
-        };
-        let wp_files =
-            extract_we_wallpaper_paths_from_config_json(&cfg_str, pref_user.as_deref());
-        for wp_file in wp_files {
-            for candidate in resolve_we_preview_candidates(&wp_file, dir) {
-                if let Some(thumb) = load_and_resize(&candidate, max_w, max_h) {
-                    tracing::debug!(
-                        path = %candidate.display(),
-                        "wallpaper: captured icon-free Wallpaper Engine project preview"
-                    );
-                    return Some(thumb);
-                }
-            }
-        }
-    }
-
-    // Tier 4: Absolute last resort (e.g. custom local URL web wallpaper with no preview file).
-    win_wallpaper::try_capture_we_live_window(&we.pids, max_w, max_h, true)
+    win_wallpaper::try_capture_we_live_window(&we.pids, max_w, max_h)
+        .or_else(|| read_wallpaper_engine_highres_from_dirs(&we.install_dirs, max_w, max_h))
 }
 
 /// Reads the host's active desktop wallpaper and returns a compact JPEG thumbnail.
@@ -2716,6 +2487,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stacked_wallpapers_preserve_both_monitors_and_gaps() {
+        let top = RectI32 { left: 300, top: -1080, right: 2220, bottom: 0 };
+        let bottom = RectI32 { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let layout = desktop_bounds([bottom, top].into_iter()).unwrap();
+        assert_eq!(compute_monitor_crop_rect(layout, top, None), Some((300, 0, 1920, 1080)));
+        assert_eq!(compute_monitor_crop_rect(layout, bottom, None), Some((0, 1080, 2560, 1440)));
+        assert!(desktop_bounds([RectI32 { left: -16000, ..top }, bottom].into_iter()).is_none());
+    }
+
     #[cfg(windows)]
     #[test]
     fn test_live_wallpaper_capture_returns_valid_jpeg() {
@@ -2738,6 +2519,14 @@ mod tests {
         if let Some(we) = win_wallpaper::detect_running_wallpaper_engine() {
             assert!(!we.pids.is_empty());
             assert!(!we.install_dirs.is_empty());
+            if std::env::var_os("UULITE_VERIFY_LIVE_WALLPAPER").is_some() {
+                let live = win_wallpaper::try_capture_we_live_window(&we.pids, 1920, 1080).unwrap();
+                let mut decoder = JpegDecoder::new(live.as_slice());
+                decoder.decode_headers().unwrap();
+                let meta = decoder.info().unwrap();
+                eprintln!("live wallpaper {}x{} ({} bytes)", meta.width, meta.height, live.len());
+                assert_eq!((meta.width, meta.height), (info.width, info.height));
+            }
             let we_jpg = read_wallpaper_engine_jpeg(1920, 1080)
                 .expect("Wallpaper Engine is running, WE wallpaper capture must succeed");
             assert!(we_jpg.len() > 1000);

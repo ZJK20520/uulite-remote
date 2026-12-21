@@ -141,7 +141,13 @@ pub fn fec_parity_shards(k: usize, loss_pct: u32, is_keyframe: bool) -> usize {
     let p = (loss_pct.saturating_add(burst_margin).min(42) as f64) / 100.0;
     let z = if is_keyframe { 3.3 } else { 2.7 };
     let max_m = MAX_PARITY_SHARDS.min(254usize.saturating_sub(k));
-    let min_m = if loss_pct <= 5 {
+    // Cover short three-packet bursts. For 4-7 data packets also
+    // tolerate a separate loss without requesting a new keyframe.
+    let min_m = if (4..=7).contains(&loss_pct) && (4..=7).contains(&k) {
+        4
+    } else if (4..=5).contains(&loss_pct) && k <= 3 {
+        3
+    } else if loss_pct <= 5 {
         2
     } else if loss_pct <= 12 {
         3
@@ -160,6 +166,25 @@ pub fn fec_parity_shards(k: usize, loss_pct: u32, is_keyframe: bool) -> usize {
         m += 1;
     }
     m.min(max_m)
+}
+
+/// Keep the pacing span and put systematic data first. A light-FEC frame
+/// with five or six data shards and four repairs would otherwise wait for
+/// the second batch even on a loss-free delivery. Cap the first burst at
+/// six datagrams and spread the remaining repairs over both later batches.
+pub fn paced_batch_size(n: usize, batches: usize, idx: usize, light_fec: bool) -> usize {
+    if light_fec && batches == 2 && (5..=8).contains(&n) {
+        if idx == 0 { 4 } else { n - 4 }
+    } else if light_fec && batches == 3 && (9..=12).contains(&n) {
+        let repairs = n - 6;
+        match idx {
+            0 => 6,
+            1 => repairs.div_ceil(2),
+            _ => repairs / 2,
+        }
+    } else {
+        (idx + 1) * n / batches - idx * n / batches
+    }
 }
 
 /// Encodes `payload` into `k` data shards + `m` GF(256) Cauchy parity shards of equal `shard_size`.
@@ -335,8 +360,9 @@ pub fn encode_fec_datagrams(
     if m == 0 {
         return None;
     }
-    // Avoid wasting tiny-frame bandwidth on huge trailing zero-padding when k == 1.
-    let eff_shard_size = if k == 1 { payload.len() } else { shard_size };
+    // Every parity shard is as large as a data shard. Balance the payload
+    // across all k shards so padding is at most k - 1 bytes per frame.
+    let eff_shard_size = payload.len().div_ceil(k);
     let shards = rs_encode_shards(&payload, k, m, eff_shard_size);
 
     let flags: u8 = if frame.keyframe { 1 } else { 0 };
@@ -678,6 +704,51 @@ mod tests {
             ts_us: seq * 16_666,
             data: vec![7; 3500],
         }
+    }
+
+    #[test]
+    fn light_fec_front_loads_small_frames_without_extra_batches() {
+        for n in 1usize..=192 {
+            let batches = n.div_ceil(4).min(6);
+            let counts = (0..batches)
+                .map(|i| paced_batch_size(n, batches, i, true))
+                .collect::<Vec<_>>();
+            assert_eq!(counts.iter().sum::<usize>(), n);
+            let max = if (9..=12).contains(&n) { 6 } else { n.div_ceil(6).max(4) };
+            assert!(counts.iter().all(|&v| v > 0 && v <= max));
+        }
+        assert_eq!(paced_batch_size(6, 2, 0, false), 3);
+        assert_eq!(paced_batch_size(9, 3, 0, true), 6);
+        assert_eq!(paced_batch_size(9, 3, 0, false), 3);
+        assert_eq!(paced_batch_size(10, 3, 1, true), 2);
+        for k in 4..=7 {
+            assert!(fec_parity_shards(k, 4, false) >= 4);
+        }
+        for k in 1..=4 {
+            let m = fec_parity_shards(k, 4, false);
+            assert!(m >= 3);
+            assert!(paced_batch_size(k + m, (k + m).div_ceil(4), 0, true) >= k);
+        }
+    }
+
+    #[test]
+    fn balanced_shards_avoid_padding_even_under_heavy_loss() {
+        let mut frame = reordered_frame(1, true);
+        frame.data = vec![5; 1970];
+        let dgrams = encode_fec_datagrams(&frame, 1020, 28).unwrap();
+        let k = dgrams[0][10] as usize;
+        assert_eq!(k, 3);
+        let len = bincode::serialized_size(&frame).unwrap() as usize;
+        assert_eq!(dgrams[0].len(), FEC_HEADER_LEN + len.div_ceil(k));
+        let mut rx = FecReassembler::new();
+        for dg in dgrams.iter().rev().take(k) {
+            let out = rx.on_fec_datagram(dg, Instant::now());
+            if let Some(f) = out.frames.first() {
+                assert_eq!(f.data, frame.data);
+                return;
+            }
+        }
+        panic!("parity-only reconstruction failed");
     }
 
     #[test]

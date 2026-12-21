@@ -536,37 +536,6 @@ pub async fn run_host(cfg: HostConfig, mut shutdown: watch::Receiver<bool>) -> R
     let hub = Arc::new(HostSessionHub::new());
     let next_session_id = Arc::new(AtomicU64::new(1));
 
-    // Background Session-1 Wallpaper Engine cache warmer (service mode):
-    // Pre-captures multi-layer / puppet / video / web Wallpaper Engine scenes into
-    // `wallpaper_cache.jpg` 3s after boot and every 75s so incoming `WallpaperReq` queries
-    // respond in <5ms without cold-spawning Session-1 helpers or timing out on cold P2P!
-    if cfg.service_mode {
-        let mut wp_stop = shutdown.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = wp_stop.changed() => { if *wp_stop.borrow() { return; } }
-                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-            }
-            let mut iv = tokio::time::interval(Duration::from_secs(75));
-            loop {
-                tokio::select! {
-                    _ = wp_stop.changed() => { if *wp_stop.borrow() { break; } }
-                    _ = iv.tick() => {
-                        let _ = tokio::task::spawn_blocking(|| {
-                            if !uu_media::wallpaper::is_wallpaper_engine_running() {
-                                return;
-                            }
-                            if uu_media::wallpaper::read_wallpaper_engine_highres_asset_jpeg(1920, 1080).is_some() {
-                                return;
-                            }
-                            let _ = crate::capture_agent::run_wallpaper_snapshot_in_user_session(3200);
-                        }).await;
-                    }
-                }
-            }
-        });
-    }
-
     loop {
         tokio::select! {
             _ = disconnect_rx.changed() => {
@@ -1000,6 +969,7 @@ async fn start_or_reuse_shared_pipeline(
     want_fps: u32,
     init_kbps: u32,
     cap_kbps: u32,
+    probe_wan: bool,
     prefer_codec: VideoCodec,
     client_name: &str,
     view_only: bool,
@@ -1061,6 +1031,7 @@ async fn start_or_reuse_shared_pipeline(
             want_height,
             want_fps,
             init_kbps,
+            probe_wan,
             prefer_codec,
             false,
             &banner_name,
@@ -1073,6 +1044,10 @@ async fn start_or_reuse_shared_pipeline(
         LAST_SESSION_W.store(ag.width, Ordering::Relaxed);
         LAST_SESSION_H.store(ag.height, Ordering::Relaxed);
 
+        let init_kbps = uu_net::video_rate::startup_kbps(
+            init_kbps, ag.fps, probe_wan,
+            matches!(ag.backend, EncoderBackend::Nvenc | EncoderBackend::Amf),
+        );
         let live_fps = Arc::new(AtomicU32::new(ag.fps.clamp(15, 144)));
         let user_cap_kbps = Arc::new(AtomicU32::new(cap_kbps.clamp(1_500, 60_000)));
         let (ac_tx, mut ac_rx) = mpsc::unbounded_channel::<ControlMsg>();
@@ -1703,32 +1678,18 @@ async fn handle_connection(
             let service_mode = cfg.service_mode;
             let jpeg = if ok {
                 tokio::task::spawn_blocking(move || {
-                    let cache_path = uu_media::wallpaper::default_wallpaper_cache_path();
-                    if uu_media::wallpaper::is_wallpaper_engine_running() {
-                        // Prefer pure native full-res asset (`scene.pkg` `.tex` or full-res image)
-                        // FIRST: zero desktop icons, 1920x1080 crisp, works directly in Session 0!
-                        if let Some(asset) =
-                            uu_media::wallpaper::read_wallpaper_engine_highres_asset_jpeg(1920, 1080)
-                        {
-                            return asset;
+                    if service_mode && uu_media::wallpaper::is_wallpaper_engine_running() {
+                        // Only the interactive session can see the renderer. Do not let a
+                        // static texture from another monitor short-circuit live capture.
+                        let path = uu_media::wallpaper::default_wallpaper_cache_path();
+                        let recent = || uu_media::wallpaper::read_cached_wallpaper_jpeg(
+                            &path, Duration::from_secs(5),
+                        );
+                        if let Some(jpeg) = recent() {
+                            return jpeg;
                         }
-                        if let Some(cached) = uu_media::wallpaper::read_cached_wallpaper_jpeg(
-                            &cache_path,
-                            Duration::from_secs(90),
-                        ) {
-                            return cached;
-                        }
-                        // Video / Web / Shader / Multi-layer Puppet wallpaper in Session-0 service:
-                        // run Session-1 helper (captures live Wallpaper Engine / Progman Monitor0 crop).
-                        if service_mode
-                            && crate::capture_agent::run_wallpaper_snapshot_in_user_session(3200)
-                        {
-                            if let Some(fresh) = uu_media::wallpaper::read_cached_wallpaper_jpeg(
-                                &cache_path,
-                                Duration::from_secs(20),
-                            ) {
-                                return fresh;
-                            }
+                        if crate::capture_agent::run_wallpaper_snapshot_in_user_session(4000) {
+                            if let Some(jpeg) = recent() { return jpeg; }
                         }
                     }
                     uu_media::wallpaper::read_desktop_wallpaper_jpeg(1920, 1080).unwrap_or_default()
@@ -2010,6 +1971,7 @@ async fn handle_connection(
         want_fps,
         init_kbps,
         cap_kbps,
+        (18..55).contains(&init_rtt_ms) && want_fps <= 60,
         prefer_codec,
         &client_name,
         view_only,
@@ -2076,7 +2038,7 @@ async fn handle_connection(
         pipe.width,
         pipe.height,
         pipe.fps,
-        init_kbps,
+        pipe.init_kbps,
         cap_kbps,
         pipe.codec,
         pipe.backend,
@@ -2178,6 +2140,7 @@ async fn handle_connection(
         let mut watcher_clean_ticks: u32 = 0;
         let mut watcher_pressure_ticks = 0u8;
         let mut loss_pct_ema: f32 = 0.0;
+        let mut burst_guard = uu_net::video_rate::BurstGuard::default();
         let mut weak_link = uu_net::video_rate::WeakLink::default();
         let mut fec_loss_pct: u32 = 0;
         let mut fec_loss_streak: u8 = 0;
@@ -2187,6 +2150,8 @@ async fn handle_connection(
         let init_qstats = conn_vid.stats();
         let mut prev_lost_pkts = init_qstats.path.lost_packets;
         let mut prev_tx_dgrams = init_qstats.udp_tx.datagrams;
+        let mut prev_tx_bytes = init_qstats.udp_tx.bytes;
+        let mut prev_lost_bytes = init_qstats.path.lost_bytes;
         let mut log_win = Instant::now();
         let mut log_frames: u64 = 0;
         let mut log_q_ms_sum: u64 = 0;
@@ -2290,7 +2255,17 @@ async fn handle_connection(
             log_q_ms_max = log_q_ms_max.max(ipc_q_ms);
 
             let abr_el = abr_win_ts.elapsed();
-            if abr_el >= Duration::from_millis(500) {
+            let adaptive_wan = min_rtt_ms >= 18 && !vid_hold_qsv_bitrate
+                && vid_fec_capable.load(Ordering::Acquire);
+            let abr_due = abr_el >= Duration::from_millis(500)
+                || (adaptive_wan && burst_guard.sample_due(abr_el.as_millis() as u64, || {
+                    let stats = conn_vid.stats();
+                    (
+                        stats.udp_tx.datagrams.saturating_sub(prev_tx_dgrams),
+                        stats.path.lost_packets.saturating_sub(prev_lost_pkts),
+                    )
+                }));
+            if abr_due {
                 let (is_driver, watcher_ceil) = {
                     let st = vid_hub.state.lock().await;
                     (st.is_abr_driver(vid_sid), st.watcher_abr_ceiling())
@@ -2299,6 +2274,10 @@ async fn handle_connection(
                 let qstats = conn_vid.stats();
                 let lost_delta = qstats.path.lost_packets.saturating_sub(prev_lost_pkts);
                 let tx_delta = qstats.udp_tx.datagrams.saturating_sub(prev_tx_dgrams);
+                let wire_bytes = qstats.udp_tx.bytes.saturating_sub(prev_tx_bytes);
+                let lost_bytes = qstats.path.lost_bytes.saturating_sub(prev_lost_bytes);
+                prev_tx_bytes = qstats.udp_tx.bytes;
+                prev_lost_bytes = qstats.path.lost_bytes;
                 prev_lost_pkts = qstats.path.lost_packets;
                 prev_tx_dgrams = qstats.udp_tx.datagrams;
                 let loss_pct = if tx_delta > 0 {
@@ -2327,6 +2306,12 @@ async fn handle_connection(
                 let congestion_loss = real_loss && (rtt_infl >= cong_rtt_thresh || loss_pct >= 30);
                 let random_isp_loss = real_loss && !congestion_loss;
 
+                // Detect true uplink saturation via credit-window backpressure (`in_flight_wait_ms`):
+                // react early (>= 80ms / 500ms) so ABR settles at the link's true clean capacity
+                // before standing bufferbloat adds 100ms+ of mouse-to-photon lag.
+                let backpressure_congested = in_flight_wait_ms >= 80 && abr_frames >= 3;
+                let backpressure_busy = in_flight_wait_ms >= 20;
+                weak_link.observe(min_rtt_ms, loss_pct, lost_delta, backpressure_congested);
                 // Engage adaptive GF(256) RS-FEC over paced QUIC Datagrams whenever real UDP loss >= 4%.
                 // CRITICAL: Do NOT kill FEC on a +22ms jitter bump! On a 10% loss link, turning FEC off
                 // dumps 11-packet 2K frames onto the reliable QUIC stream where 69% of frames stall 1-3 RTTs,
@@ -2346,10 +2331,22 @@ async fn handle_connection(
                         fec_loss_pct = 0;
                         fec_clean_ticks = 0;
                         fec_bloat_streak = 0;
+                    } else if (weak_link.sustained_drops() || (fec_loss_pct == 4 && lost_delta > 0)
+                        || (adaptive_wan && cur_fps <= 60 && lost_delta >= 5 && loss_pct == 3))
+                        && loss_pct < 4 && loss_pct_ema < 4.0
+                    {
+                        // Even 1% packet loss frequently blocks a 20-packet reliable frame.
+                        // Use light parity after two active windows, with the same handoff barrier.
+                        if fec_loss_pct < 4 && last_reliable_seq > *ack_rx.borrow() {
+                            reliable_barrier_seq = reliable_barrier_seq.max(last_reliable_seq);
+                        }
+                        fec_loss_pct = 4;
+                        fec_clean_ticks = 0;
                     } else if (loss_pct >= 4 && lost_delta >= 3) || loss_pct_ema >= 4.0 {
                         fec_loss_streak = fec_loss_streak.saturating_add(1);
                         fec_clean_ticks = 0;
-                        let fast_trigger = loss_pct >= 8 && lost_delta >= 5;
+                        let fast_trigger = lost_delta >= 5
+                            && (loss_pct >= 8 || (adaptive_wan && cur_fps <= 60 && loss_pct >= 4));
                         if fec_loss_pct >= 4 || fast_trigger || fec_loss_streak >= 2 {
                             let was_off = fec_loss_pct < 4;
                             let target_p = (loss_pct_ema.ceil() as u32)
@@ -2364,11 +2361,13 @@ async fn handle_connection(
                         fec_loss_streak = 0;
                         if fec_loss_pct > 0 {
                             fec_clean_ticks = fec_clean_ticks.saturating_add(1);
-                            if fec_clean_ticks >= 8 || loss_pct_ema < 2.0 {
+                            if fec_clean_ticks >= 8 || (loss_pct_ema < 2.0
+                                && (fec_loss_pct != 4 || fec_clean_ticks >= 3))
+                            {
                                 fec_loss_pct = 0;
                                 fec_clean_ticks = 0;
                             } else {
-                                fec_loss_pct = (loss_pct_ema.ceil() as u32).clamp(6, fec_loss_pct);
+                                fec_loss_pct = (loss_pct_ema.ceil() as u32).clamp(4, fec_loss_pct);
                             }
                         }
                     }
@@ -2377,16 +2376,15 @@ async fn handle_connection(
                     fec_loss_pct = 0;
                     fec_bloat_streak = 0;
                 }
+                if adaptive_wan {
+                    fec_loss_pct = burst_guard.observe(
+                        wire_bytes, lost_bytes, el_ms, cur_fps, fec_loss_pct,
+                    );
+                }
                 vid_recent_loss.store(
                     fec_loss_pct >= 4 || loss_pct >= 2 || lost_delta >= 4,
                     Ordering::Relaxed,
                 );
-                // Detect true uplink saturation via credit-window backpressure (`in_flight_wait_ms`):
-                // react early (>= 80ms / 500ms) so ABR settles at the link's true clean capacity
-                // before standing bufferbloat adds 100ms+ of mouse-to-photon lag.
-                let backpressure_congested = in_flight_wait_ms >= 80 && abr_frames >= 3;
-                let backpressure_busy = in_flight_wait_ms >= 20;
-                weak_link.observe(min_rtt_ms, loss_pct, lost_delta, backpressure_congested);
                 let raw_queue = rtt_infl >= queue_thresh && abr_frames >= 2;
                 if raw_queue {
                     queue_streak = queue_streak.saturating_add(1);
@@ -2658,8 +2656,48 @@ async fn handle_connection(
                         } else {
                             0
                         };
-                        if let Some(budget) = weak_link.ceiling(qstats.path.cwnd, cur_rtt_ms, parity_pct) {
+                        if fec_loss_pct == 4 && min_rtt_ms >= 18 {
+                            let budget = uu_net::video_rate::WeakLink::light_fec_ceiling(
+                                qstats.path.cwnd, cur_rtt_ms, parity_pct,
+                            );
+                            next_kbps = next_kbps.min(budget);
+                        }
+                        weak_link.observe_delivery(wire_bytes, lost_bytes, el_ms, live_kbps, parity_pct);
+                        let probe_busy = backpressure_busy || rtt_infl > 8 || drops_delta > 0
+                            || abr_frames < 3 || cap_kbps != raw_cap;
+                        let burst_budget = if adaptive_wan {
+                            burst_guard.budget(live_kbps, tx_kbps, loss_pct, probe_busy)
+                        } else {
+                            None
+                        };
+                        if adaptive_wan && cur_fps <= 60 && vid_init_kbps == 4_800 {
+                            if let Some(probe) = burst_guard.startup_probe(live_kbps, tx_kbps, loss_pct, probe_busy) {
+                                next_kbps = next_kbps.max(probe).min(cap_kbps);
+                            }
+                        }
+                        if burst_budget.is_none() {
+                            if let Some(probe) = weak_link.recovery_probe(live_kbps, tx_kbps, probe_busy) {
+                                next_kbps = next_kbps.max(probe);
+                            }
+                        }
+                        if let Some(budget) = burst_budget {
+                            next_kbps = if probe_busy || congestion_loss || early_queue {
+                                next_kbps.min(budget)
+                            } else {
+                                budget
+                            }.min(cap_kbps);
+                            next_kbps = next_kbps.min(uu_net::video_rate::WeakLink::light_fec_ceiling(
+                                qstats.path.cwnd, cur_rtt_ms, parity_pct,
+                            ));
+                            abr_clean_ticks = 0;
+                            ceil_probe_ticks = 0;
+                        } else if let Some(budget) = weak_link.ceiling(qstats.path.cwnd, cur_rtt_ms, parity_pct) {
+                            // A low-RTT lossy interval is not a clean bandwidth probe.
+                            // In particular, don't jump back toward 4500 during a hold.
                             next_kbps = next_kbps.min(budget).min(cap_kbps);
+                            if severe_queue || congestion_loss || backpressure_congested {
+                                next_kbps = next_kbps.min(live_kbps);
+                            }
                             abr_clean_ticks = 0;
                             ceil_probe_ticks = 0;
                         }
@@ -2696,7 +2734,7 @@ async fn handle_connection(
                 if log_win.elapsed() >= Duration::from_secs(5) {
                     let avg_q = log_q_ms_sum / log_frames.max(1);
                     info!(
-                        "host video stats (sid={}): sent={} fec_sent={} fec_loss={}% win={} live_kbps={} ipc_q_avg={}ms ipc_q_max={}ms subscriber_q_max={queue_max_ms}ms ack_wait_max={ack_max_ms}ms write_max={send_max_ms}ms rtt={}ms base={}ms cwnd={}KB lost_total={}",
+                        "host video stats (sid={}): sent={} fec_sent={} fec_loss={}% win={} live_kbps={} ipc_q_avg={}ms ipc_q_max={}ms subscriber_q_max={queue_max_ms}ms ack_wait_max={ack_max_ms}ms write_max={send_max_ms}ms rtt={}ms base={}ms cwnd={}KB lost_total={} wire_bytes_total={} lost_bytes_total={}",
                         vid_sid,
                         log_frames,
                         log_fec_frames,
@@ -2708,7 +2746,9 @@ async fn handle_connection(
                         cur_rtt_ms,
                         min_rtt_ms,
                         qstats.path.cwnd / 1024,
-                        qstats.path.lost_packets
+                        qstats.path.lost_packets,
+                        qstats.udp_tx.bytes,
+                        qstats.path.lost_bytes
                     );
                     log_frames = 0;
                     log_fec_frames = 0;
@@ -2789,7 +2829,9 @@ async fn handle_connection(
                                     tokio::time::sleep_until(target).await;
                                 }
                             }
-                            let count = (idx + 1) * n / batches - idx * n / batches;
+                            let count = uu_proto::fec::paced_batch_size(
+                                n, batches, idx, fec_loss_pct <= 6,
+                            );
                             for dg in packets.by_ref().take(count) {
                                 if conn_vid.send_datagram(dg.into()).is_err() {
                                     all_ok = false;
@@ -3524,6 +3566,7 @@ async fn try_start_session1_agent(
     height: u32,
     fps: u32,
     kbps: u32,
+    probe_wan: bool,
     prefer_codec: VideoCodec,
     view_only: bool,
     client_name: &str,
@@ -3550,6 +3593,7 @@ async fn try_start_session1_agent(
                 height,
                 fps,
                 kbps,
+                probe_wan,
                 prefer_codec,
                 view_only,
                 &cn_spawn,
