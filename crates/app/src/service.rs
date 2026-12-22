@@ -1729,7 +1729,6 @@ pub async fn run_daemon(
         active_sessions,
     };
     let host_shutdown = shutdown.clone();
-    let auto_update_st = st.clone();
     let mut auto_update_shutdown = shutdown.clone();
     tokio::spawn(async move {
         if let Err(e) = run_host(host_cfg, host_shutdown).await {
@@ -1738,15 +1737,15 @@ pub async fn run_daemon(
     });
 
     // Test-branch only: automatically check GitHub `test-latest` pre-release and
-    // launch a SHA-256 verified silent overwrite install when the host is idle.
+    // immediately launch a SHA-256 verified silent overwrite install.
     tokio::spawn(async move {
         let mut first = true;
         loop {
             let wait = if first {
                 first = false;
-                Duration::from_secs(20)
+                Duration::from_secs(15)
             } else {
-                Duration::from_secs(15 * 60)
+                Duration::from_secs(10 * 60)
             };
             tokio::select! {
                 _ = auto_update_shutdown.changed() => {
@@ -1757,17 +1756,10 @@ pub async fn run_daemon(
             if read_update_channel() != "test" {
                 continue;
             }
-            let idle = {
-                let s = auto_update_st.active_sessions.read().await;
-                s.controller.is_none() && s.watchers.is_empty()
-            };
-            if !idle {
-                continue;
-            }
             match crate::updater::check_and_run_silent_test_update().await {
                 Ok(Some(build)) => {
                     info!(
-                        "auto-update: launched silent overwrite install for test build {} (current={})",
+                        "auto-update: launched immediate silent overwrite install for test build {} (current={})",
                         build,
                         crate::APP_BUILD
                     );

@@ -9,7 +9,7 @@
 > - **兼容性与已知风险**：与旧版 `3.9.30/3.9.31` 连接时不会触发 `ULG1` 日志互发；跨流剪贴板到达顺序与快速粘贴竞态待实测；复测 SK 前需对齐两端版本；编译存在 `log_bundle.rs` 未使用 `bail` 导入及既有工程警告。详见 [docs/交接-20261222.md](docs/交接-20261222.md)。
 > - **无头覆盖安装（SSH 批量）**：可使用 `tools/install-silent.ps1` 静默覆盖安装（默认沿用原目录与 `config.json` 并强制 `!resetconfig`，可选 `-Headless` / `-AllowBg` / `-AutoStart` / `-InstallerUrl` / `-Sha256` / `-DryRun`）。
 > - **服务端自动接收全量日志（可选）**：`uu-relay-server` 新增默认关闭的 `POST /api/debug-logs`（需传 `--allow-debug-logs` 或 `UU_ALLOW_DEBUG_LOGS=1` 开启，可选 `--debug-logs-dir` 默认 `./debug-logs`，**按设备仅保留最新 1 份**）。开启后客户端注册成功及日志增量 ≥ 1 KiB（间隔 ≥ 120 秒）会自动上传未脱敏当前日志（不再传 `.log.old`）；`ULG1` 延后 5 秒再互发以避免握手期抢带宽。
-> - **自动更新通道（仅 `test` 分支）**：本分支新增 `test-latest` pre-release 自动构建工作流（`.github/workflows/test-prerelease.yml`），客户端「关于」弹窗支持切换 `test` / `main` 通道；**处于 `test` 通道时，后台服务启动 20 秒后及每 15 分钟会自动检测 `test-latest`，在无活跃会话时经 SHA-256 校验后立即后台静默覆盖安装（保留 `config.json`）**。`main` 分支保持不变。
+> - **自动更新通道（仅 `test` 分支）**：本分支新增 `test-latest` pre-release 自动构建工作流（`.github/workflows/test-prerelease.yml`），客户端「关于」弹窗支持切换 `test` / `main` 通道；**处于 `test` 通道时，后台服务启动 15 秒后及每 10 分钟会自动检测 `test-latest`，经 SHA-256 校验后立即后台静默覆盖安装（保留 `config.json`）**。`main` 分支保持不变。
 
 <div align="center">
 
