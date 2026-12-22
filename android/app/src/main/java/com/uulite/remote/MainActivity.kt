@@ -1818,7 +1818,7 @@ class MainActivity : AppCompatActivity() {
     private fun loadCachedWallpapersFromDisk() {
         for (p in peers) {
             if (wallpaperCache.containsKey(p.id)) continue
-            val f = File(cacheDir, "wp_${p.id}.jpg")
+            val f = File(cacheDir, "wp_v4_${p.id}.jpg")
             if (f.exists()) {
                 BitmapFactory.decodeFile(f.absolutePath)?.let { wallpaperCache[p.id] = it }
             }
@@ -2071,7 +2071,7 @@ class MainActivity : AppCompatActivity() {
                         val bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
                         if (bmp != null) {
                             wallpaperCache[peer.id] = bmp
-                            File(cacheDir, "wp_${peer.id}.jpg").writeBytes(jpeg)
+                            File(cacheDir, "wp_v4_${peer.id}.jpg").writeBytes(jpeg)
                             gotWallpaper = true
                             runOnUiThread { renderCurrentScreen() }
                         }
@@ -2243,7 +2243,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyPeerWallpaperToPhone(peer: PeerItem) {
-        val src = File(cacheDir, "wp_${peer.id}.jpg")
+        val src = File(cacheDir, "wp_v4_${peer.id}.jpg")
         if (!src.exists()) { toast("暂未拉取到该电脑壁纸"); return }
         val dst = File(filesDir, "custom_wallpaper.img")
         src.copyTo(dst, overwrite = true)

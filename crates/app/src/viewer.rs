@@ -83,6 +83,7 @@ struct HudStatePush<'a> {
     host: &'a str,
     codec: &'a str,
     codec_pref: &'a str,
+    lossless_available: bool,
     stats: HudStats,
     stretch: bool,
     view_only: bool,
@@ -102,6 +103,7 @@ struct HudStatePush<'a> {
     audio_vol: u32,
     compat_gdi: bool,
     fps_mouse: bool,
+    mouse_gain: crate::remote_mouse::Gain,
     grab_keys: bool,
     gamepad_on: bool,
 }
@@ -249,9 +251,14 @@ struct WatchIpcMsg {
 
 #[derive(Debug)]
 enum ViewerEvent {
+    #[cfg(windows)]
+    RemoteScreenshot,
+    #[cfg(windows)]
+    GrabbedKey { vk: u16, scan: u16, down: bool },
     AwaitingFrame { epoch: u64, host: String },
     LinkMode(String),
-    CodecInfo(VideoCodec, EncoderBackend),
+    CodecInfo(VideoCodec, Option<EncoderBackend>),
+    EncoderReport(VideoCodec, EncoderBackend),
     Geometry(u32, u32),
     Stats(HudStats),
     HostTelemetry(HostTelemetry),
@@ -1301,8 +1308,10 @@ fn codec_short_label(c: VideoCodec) -> &'static str {
     }
 }
 
-fn codec_detail_label(c: VideoCodec, b: EncoderBackend) -> String {
+fn codec_detail_label(c: VideoCodec, backend: Option<EncoderBackend>) -> String {
+    if c == VideoCodec::Lz4Bgra { return "LZ4/无损".into(); }
     let cs = codec_short_label(c);
+    let Some(b) = backend else { return cs.into(); };
     let bs = match b {
         EncoderBackend::Nvenc => "NVENC",
         EncoderBackend::Amf => "AMF",
@@ -1523,7 +1532,7 @@ impl ViewerStatsOverlay {
         stats: HudStats,
         tel: &HostTelemetry,
         codec: VideoCodec,
-        backend: EncoderBackend,
+        backend: Option<EncoderBackend>,
         privacy: bool,
         cas_active: bool,
         link_mode: &str,
@@ -1581,7 +1590,8 @@ fn hud_webview_data_dir() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
-    let dir = base.join("UULite").join("WebView2");
+    // Keep viewer overlays separate from the dashboard's WebView2 processes.
+    let dir = base.join("UULite").join("ViewerWebView2");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -1989,10 +1999,11 @@ impl ViewerHud {
         let codec_js = serde_json::to_string(st.codec).unwrap_or_else(|_| "\"\"".into());
         let pref_js = serde_json::to_string(st.codec_pref).unwrap_or_else(|_| "\"auto\"".into());
         let js = format!(
-            "if(window.__updateHud)window.__updateHud({{host:{},codec:{},codec_pref:{},w:{},h:{},fps:{},kbps:{},rtt:{},elapsed:{},stretch:{},view_only:{},fullscreen:{},always_on_top:{},stats_mode:{},menu_open:{},files_open:{},fs_hidden:{},privacy:{},opacity:{},target_fps:{},target_kbps:{},quality_mode:{},sharpness:{},audio_on:{},audio_vol:{},compat_gdi:{},fps_mouse:{},grab_keys:{},gamepad_on:{}}});",
+            "if(window.__updateHud)window.__updateHud({{host:{},codec:{},codec_pref:{},lossless_available:{},w:{},h:{},fps:{},kbps:{},rtt:{},elapsed:{},stretch:{},view_only:{},fullscreen:{},always_on_top:{},stats_mode:{},menu_open:{},files_open:{},fs_hidden:{},privacy:{},opacity:{},target_fps:{},target_kbps:{},quality_mode:{},sharpness:{},audio_on:{},audio_vol:{},compat_gdi:{},fps_mouse:{},desktop_gain:{},game_gain:{},grab_keys:{},gamepad_on:{}}});",
             host_js,
             codec_js,
             pref_js,
+            st.lossless_available,
             st.stats.w,
             st.stats.h,
             st.stats.fps,
@@ -2017,6 +2028,8 @@ impl ViewerHud {
             st.audio_vol,
             st.compat_gdi,
             st.fps_mouse,
+            st.mouse_gain.desktop,
+            st.mouse_gain.game,
             st.grab_keys,
             st.gamepad_on
         );
@@ -2271,7 +2284,8 @@ impl ViewerSingleInstanceGuard {
     fn acquire_for(target: SocketAddr) -> Option<Self> {
         use std::ptr;
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-        use windows_sys::Win32::System::Threading::CreateMutexW;
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
 
         let key = viewer_target_mutex_key(target);
         let full = format!("Local\\UULite_v3_Viewer_{key}\0");
@@ -2284,8 +2298,12 @@ impl ViewerSingleInstanceGuard {
                 });
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
-                CloseHandle(handle);
-                return None;
+                // The dashboard removes a closing viewer before its 700 ms exit
+                // grace expires. Only wait in the new child, never on the UI thread.
+                if !matches!(WaitForSingleObject(handle, 1100), WAIT_ABANDONED | WAIT_OBJECT_0) {
+                    CloseHandle(handle);
+                    return None;
+                }
             }
             Some(Self { handle })
         }
@@ -2297,6 +2315,7 @@ impl Drop for ViewerSingleInstanceGuard {
     fn drop(&mut self) {
         if !self.handle.is_null() {
             unsafe {
+                windows_sys::Win32::System::Threading::ReleaseMutex(self.handle);
                 windows_sys::Win32::Foundation::CloseHandle(self.handle);
             }
         }
@@ -2317,8 +2336,8 @@ impl ViewerSingleInstanceGuard {
 pub(crate) fn focus_viewer_window_by_pid(target_pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, SetForegroundWindow, ShowWindowAsync, SW_RESTORE, SW_SHOW,
     };
 
     struct Ctx {
@@ -2337,13 +2356,12 @@ pub(crate) fn focus_viewer_window_by_pid(target_pid: u32) -> bool {
         let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         if len > 0 {
             let title = String::from_utf16_lossy(&buf[..len as usize]);
-            if title.starts_with("UU Lite") && (IsWindowVisible(hwnd) != 0 || IsIconic(hwnd) != 0) {
+            if title.starts_with("UU Lite 远程 - ") && (IsWindowVisible(hwnd) != 0 || IsIconic(hwnd) != 0) {
                 if IsIconic(hwnd) != 0 {
-                    ShowWindow(hwnd, SW_RESTORE);
+                    ShowWindowAsync(hwnd, SW_RESTORE);
                 } else {
-                    ShowWindow(hwnd, SW_SHOW);
+                    ShowWindowAsync(hwnd, SW_SHOW);
                 }
-                let _ = BringWindowToTop(hwnd);
                 let _ = SetForegroundWindow(hwnd);
                 ctx.found = true;
                 return 0;
@@ -2391,9 +2409,9 @@ pub(crate) fn close_viewer_window_by_pid(target_pid: u32) -> bool {
         let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         if len > 0 {
             let title = String::from_utf16_lossy(&buf[..len as usize]);
-            if title.starts_with("UU Lite") {
-                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                ctx.sent = true;
+            if title.starts_with("UU Lite 远程 - ") {
+                ctx.sent = PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0;
+                return 0;
             }
         }
         1
@@ -2576,8 +2594,8 @@ pub(crate) fn query_viewer_state_by_pid(_target_pid: u32) -> (&'static str, Opti
 pub(crate) fn focus_existing_viewer_window(peer_hint: &str) -> bool {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GetWindowTextW, IsIconic, IsWindowVisible,
-        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        EnumWindows, GetWindowTextW, IsIconic, IsWindowVisible,
+        SetForegroundWindow, ShowWindowAsync, SW_RESTORE, SW_SHOW,
     };
 
     struct Ctx<'a> {
@@ -2598,11 +2616,10 @@ pub(crate) fn focus_existing_viewer_window(peer_hint: &str) -> bool {
                 && (ctx.hint.is_empty() || title.contains(ctx.hint));
             if matches_title {
                 if IsIconic(hwnd) != 0 {
-                    ShowWindow(hwnd, SW_RESTORE);
+                    ShowWindowAsync(hwnd, SW_RESTORE);
                 } else {
-                    ShowWindow(hwnd, SW_SHOW);
+                    ShowWindowAsync(hwnd, SW_SHOW);
                 }
-                let _ = BringWindowToTop(hwnd);
                 let _ = SetForegroundWindow(hwnd);
                 ctx.found = true;
                 return 0;
@@ -2682,6 +2699,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
     let viewer_win_id = window.id();
     // Create Watch Mode drawing/zoom overlay BEFORE HUD, Stats & RemoteCursor so the top bar,
     // Control Center, click-through Stats HUD, and remote cursor crosshair always float cleanly above it.
+    info!("viewer startup watch_overlay");
     let watch_ov = ViewerWatchOverlay::create(&event_loop, &window, proxy.clone());
     let mut remote_cursor_ov: Option<RemoteCursorOverlay> = {
         #[cfg(windows)]
@@ -2694,13 +2712,16 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
             None
         }
     };
+    info!("viewer startup control_overlay");
     let hud = ViewerHud::create(&event_loop, &window, proxy.clone());
+    info!("viewer startup stats_overlay");
     let stats_ov = ViewerStatsOverlay::create(
         &event_loop,
         &window,
         proxy.clone(),
         init_stats_mode,
     );
+    info!("viewer startup graphics");
     let init_top_inset = (CHROME_BAR_H * window.scale_factor()).round() as u32;
     window.set_focus();
 
@@ -2757,15 +2778,9 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
         "viewer: hardware HEVC (H.265) D3D11VA decode supported = {}",
         client_hevc_hw
     );
-    let last_clip_hash = Arc::new(AtomicU64::new(0));
-    let last_img_clip_hash = Arc::new(AtomicU64::new(0));
-    let last_file_clip_hash = Arc::new(AtomicU64::new(0));
     let host_clip_files_capable = Arc::new(AtomicBool::new(false));
     let drop_cap = Arc::new(AtomicBool::new(false));
     let host_drag_capable = Arc::new(AtomicBool::new(false));
-    // Sequence + timestamp echo guard breaks lossy JPEG & CF_HDROP clipboard ping-pong loops.
-    let remote_clip_seq = Arc::new(AtomicU32::new(0));
-    let remote_clip_ms = Arc::new(AtomicU64::new(0));
     let stop_flag = Arc::new(AtomicBool::new(false));
     // Keep local UULiteService aware that UU Lite is actively running in Session 1 whenever
     // a viewer window is open (even if the main dashboard window was closed earlier).
@@ -2825,7 +2840,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
     let bulk_rx_shared = Arc::new(tokio::sync::Mutex::new(bulk_rx));
 
     // Optional Win32 low-level keyboard hook for forwarding Win / Alt+Tab when grab_sys_keys is enabled.
-    let grab_sys_keys_flag = Arc::new(AtomicBool::new(false));
+    let grab_sys_keys_flag = Arc::new(AtomicBool::new(true));
     let viewer_focused_flag = Arc::new(AtomicBool::new(true));
     let view_only_flag = Arc::new(AtomicBool::new(opts.view_only));
     #[cfg(windows)]
@@ -2838,7 +2853,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
             viewer_focused_flag.clone(),
             view_only_flag.clone(),
             stop_flag.clone(),
-            ctrl_tx.clone(),
+            proxy.clone(),
         );
     }
 
@@ -2885,8 +2900,6 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
     let redraw_queued_bg = redraw_queued.clone();
     let use_d3d_bg = use_d3d_flag.clone();
     let shared_d3d_bg = shared_d3d.clone();
-    let clip_hash_bg = last_clip_hash.clone();
-    let img_clip_hash_bg = last_img_clip_hash.clone();
     let host_clip_files_bg = host_clip_files_capable.clone();
     let drop_bg = drop_cap.clone();
     let host_drag_bg = host_drag_capable.clone();
@@ -2920,10 +2933,12 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
             let mut attempt: u32 = 0;
             let mut backoff_secs: u64 = 1;
             let mut epoch = 0u64;
+            let switch = Arc::new(Mutex::new(crate::link_health::Switch::default()));
             while !stop_net.load(Ordering::Relaxed) {
                 epoch += 1;
                 let session_start = Instant::now();
                 let res = quic_client_loop(
+                    switch.clone(),
                     target,
                     epoch,
                     presented_epoch_net.clone(),
@@ -2939,8 +2954,6 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     fb_bg.clone(),
                     dirty_bg.clone(),
                     redraw_queued_bg.clone(),
-                    clip_hash_bg.clone(),
-                    img_clip_hash_bg.clone(),
                     host_clip_files_bg.clone(),
                     host_drag_bg.clone(),
                     drop_bg.clone(),
@@ -2964,7 +2977,13 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                 match res {
                     Ok(()) => break,
                     Err(e) => {
-                        let msg = e.to_string();
+                        let mut msg = e.to_string();
+                        // Do not repeatedly plug/unplug a driver on a missing first frame.
+                        if std::env::var("UULITE_VIRTUAL_DISPLAY").as_deref() == Ok("1")
+                            && (msg.contains(FIRST_FRAME_TIMEOUT_TAG) || msg.contains("[PRE_WELCOME]"))
+                        {
+                            msg = "host rejected session: VDD|虚拟屏连接超时，未收到可显示的画面。请检查被控端驱动后重试。".into();
+                        }
                         warn!("viewer session ended: {msg}");
                         // Do not auto-reconnect on explicit host rejection / auth / PIN / busy controller;
                         // display a clear interactive card and wait for manual retry, watch-join, or close.
@@ -2996,6 +3015,8 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                                     format!("主机正由「{h_lbl}」控制中（防冲突：禁止多端同时控制）"),
                                     "同一台被控电脑同时仅允许 1 台主机操控，但支持多台设备以观看模式同时查看画面。点击下方「改为观看模式加入」即可立即观看。".to_string(),
                                 )
+                            } else if let Some(reason) = clean_reason.strip_prefix("VDD|") {
+                                (reason.to_string(), crate::virtual_screen::GUIDE.to_string())
                             } else if clean_reason.contains("PIN_REQUIRED") {
                                 (
                                     "对方主机开启了访问密码保护".to_string(),
@@ -3072,7 +3093,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         let toast_msg = if let Some(reason) = msg.strip_prefix("[P2P] ") {
                             format!("{reason}。仅直连，{backoff_secs} 秒后重试（第 {attempt} 次）")
                         } else if msg.contains(FIRST_FRAME_TIMEOUT_TAG) {
-                            format!("未收到可显示的桌面画面，{backoff_secs} 秒后自动重连（第 {attempt} 次）")
+                            format!("未收到画面，{backoff_secs} 秒后重连。禁用显示器请勿创建虚拟屏，真正无屏请在连接前勾选。")
                         } else if msg.contains("[PRE_WELCOME]") {
                             format!(
                                 "远端握手中断（请确认被控端已更新至最新版 UU Lite），{}秒后自动重连 (第{}次)...",
@@ -3098,7 +3119,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
         });
     });
 
-    // Local 300ms clipboard watcher (files CF_HDROP + text + image CF_DIB, sequence + hash echo suppression).
+    // Local clipboard watcher for CF_HDROP, text and bitmap changes.
     // Routed over the lower-priority `bulk_tx` channel so screenshots/files never block clicks/keys/ACKs.
     let (paste_tx, paste_rx) = std::sync::mpsc::sync_channel::<u32>(2);
     let paste_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -3116,43 +3137,21 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
         }
     });
     let clip_tx = bulk_tx.clone();
-    let clip_hash_watch = last_clip_hash.clone();
-    let img_clip_watch = last_img_clip_hash.clone();
-    let file_clip_watch = last_file_clip_hash.clone();
+    let text_tx = ctrl_tx.clone();
     let clip_files_cap_watch = host_clip_files_capable.clone();
-    let clip_rseq = remote_clip_seq.clone();
-    let clip_rms = remote_clip_ms.clone();
     let clip_stop = stop_flag.clone();
     let clip_vo = view_only_flag.clone();
     let clip_proxy = event_loop.create_proxy();
     std::thread::spawn(move || {
-        let mut last_seq = clipboard::sequence();
-        if let Some(init_files) = clipboard::read_file_paths() {
-            file_clip_watch.store(clipboard::file_paths_hash(&init_files), Ordering::Relaxed);
-        } else if let Some(init_txt) = clipboard::read_text() {
-            clip_hash_watch.store(clipboard::text_hash(&init_txt), Ordering::Relaxed);
-        } else if let Some(init_img) = clipboard::read_image_jpeg() {
-            img_clip_watch.store(clipboard::bytes_hash(&init_img), Ordering::Relaxed);
-        }
+        let mut watch = clipboard::Watch::start();
         while !clip_stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(300));
-            let seq = clipboard::sequence();
-            if seq == last_seq {
+            std::thread::sleep(Duration::from_millis(60));
+            let Some((seq, change)) = watch.poll(!clip_vo.load(Ordering::Acquire), false) else {
                 continue;
-            }
-            last_seq = seq;
-            if clip_vo.load(Ordering::Relaxed) {
-                continue;
-            }
-            let now_ms = now_us() / 1000;
-            if (seq != 0 && seq == clip_rseq.load(Ordering::Acquire))
-                || now_ms.saturating_sub(clip_rms.load(Ordering::Acquire)) < 1_200
-            {
-                continue;
-            }
-            if let Some(paths) = clipboard::read_file_paths() {
-                let h = clipboard::file_paths_hash(&paths);
-                if file_clip_watch.swap(h, Ordering::Relaxed) != h {
+            };
+            if clip_vo.load(Ordering::Acquire) { continue; }
+            match change {
+                clipboard::Change::Files(paths) => {
                     if !clip_files_cap_watch.load(Ordering::Acquire) {
                         let _ = clip_proxy.send_event(ViewerEvent::Toast(
                             "被控端版本低于 v3.9.9，暂不支持剪贴板传文件（可先拖拽或升级被控端）".into(),
@@ -3160,6 +3159,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     } else if let Some(files) =
                         clipboard::collect_clipboard_files(&paths, clipboard::MAX_CLIP_FILES_BYTES)
                     {
+                        if seq != clipboard::sequence() || clip_vo.load(Ordering::Acquire) { continue; }
                         let total_sz: usize = files.iter().map(|(_, d)| d.len()).sum();
                         let label = if files.len() == 1 {
                             files[0].0.clone()
@@ -3184,29 +3184,18 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         ));
                     }
                 }
-                continue;
-            }
-            if let Some(text) = clipboard::read_text().filter(|_| !clipboard::has_bitmap()) {
-                if !text.is_empty() {
-                    let h = clipboard::text_hash(&text);
-                    if clip_hash_watch.swap(h, Ordering::Relaxed) != h {
-                        info!("viewer: sending local clipboard ({} bytes)", text.len());
-                        if clip_tx.blocking_send(ControlMsg::ClipboardText { text }).is_err() {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-            }
-            if seq != 0 && watch_paste.load(Ordering::Acquire) == seq { continue; }
-            if let Some(jpeg) = clipboard::read_image_jpeg() {
-                if seq != clipboard::sequence() || (seq != 0 && watch_paste.load(Ordering::Acquire) == seq) { continue; }
-                let h = clipboard::bytes_hash(&jpeg);
-                if img_clip_watch.swap(h, Ordering::Relaxed) != h {
-                    info!("viewer: sending local clipboard image ({} bytes)", jpeg.len());
-                    if clip_tx.blocking_send(ControlMsg::ClipboardImage { jpeg }).is_err() {
+                clipboard::Change::Text(text) => {
+                    // Keep short text ahead of the following Ctrl+V on the ordered input
+                    // stream. Large payloads still use the paced transfer channel.
+                    if text.len() <= 4096 {
+                        if text_tx.send(ControlMsg::ClipboardText { text }).is_err() { break; }
+                    } else if clip_tx.blocking_send(ControlMsg::ClipboardText { text }).is_err() {
                         break;
                     }
+                }
+                clipboard::Change::Image(jpeg) => {
+                    if watch_paste.load(Ordering::Acquire) == seq { continue; }
+                    if clip_tx.blocking_send(ControlMsg::ClipboardImage { jpeg }).is_err() { break; }
                 }
             }
         }
@@ -3221,6 +3210,59 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
     let mut last_click_at = Instant::now() - Duration::from_secs(1);
     let mut pending_mouse: Option<(f32, f32)> = None;
     let mut last_cursor_norm: Option<(f32, f32)> = None;
+    // Win32 clipboard ownership can be held by screenshot tools. Never wait
+    // for it, decode images or stage incoming files on the window thread.
+    // A single bounded writer keeps text, files and images in receive order.
+    let (incoming_clip, clip_jobs) = std::sync::mpsc::sync_channel::<ViewerEvent>(3);
+    let clip_notice = event_loop.create_proxy();
+    let clip_closed = stop_flag.clone();
+    let clip_read_only = view_only_flag.clone();
+    std::thread::Builder::new().name("viewer-clipboard".into()).spawn(move || {
+        while let Ok(job) = clip_jobs.recv() {
+            if clip_closed.load(Ordering::Acquire) { break; }
+            if clip_read_only.load(Ordering::Acquire) { continue; }
+            match job {
+                ViewerEvent::Clipboard(text) => {
+                    match clipboard::write_text(&text) {
+                        Ok(()) => {}
+                        Err(e) => warn!("viewer: clipboard write failed: {e}"),
+                    }
+                }
+                ViewerEvent::ClipboardImage(jpeg) => {
+                    match clipboard::write_image_jpeg(&jpeg) {
+                        Ok(()) => {}
+                        Err(e) => warn!("viewer: clipboard image write failed: {e}"),
+                    }
+                }
+                ViewerEvent::ClipboardFiles(files) => {
+                    let label = if files.len() == 1 {
+                        files[0].0.clone()
+                    } else if !files.is_empty() {
+                        format!("{} 等 {} 个文件", files[0].0, files.len())
+                    } else {
+                        String::new()
+                    };
+                    match clipboard::stage_clipboard_files(&files) {
+                        Ok(paths) => {
+                            match clipboard::write_file_paths(&paths) {
+                                Ok(()) => {
+                                    if !label.is_empty() {
+                                        let _ = clip_notice.send_event(ViewerEvent::Toast(
+                                            format!("远端文件 {label} 已写入剪贴板，本机直接 Ctrl+V 粘贴")
+                                        ));
+                                    }
+                                }
+                                Err(e) => warn!("viewer: CF_HDROP clipboard write failed: {e}"),
+                            }
+                        }
+                        Err(e) => warn!("viewer: stage remote clipboard files failed: {e}"),
+                    }
+                }
+                _ => unreachable!("only incoming clipboard jobs are queued"),
+            }
+        }
+    })?;
+
     let mut pressed_keys: HashSet<(u16, u16)> = HashSet::new();
     let mut pressed_buttons: HashSet<u8> = HashSet::new();
     let mut is_fullscreen = false;
@@ -3254,6 +3296,10 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
     let mut audio_prefs_dirty = false;
     let mut last_prefs_save = Instant::now() - Duration::from_secs(1);
     let mut compat_gdi = false;
+    let gain_path = viewer_prefs_path().with_file_name("mouse")
+        .join(format!("peer-{}.json", viewer_target_mutex_key(target)));
+    let mut mouse_gain = crate::remote_mouse::Gain::load(&gain_path);
+    let mut pointer = crate::remote_mouse::Pointer::default();
     let mut fps_mouse = false;
     let mut auto_rel_mouse = false;
     let mut auto_rel_grabbed = false;
@@ -3263,10 +3309,11 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
     let mut rel_acc_x: f64 = 0.0;
     let mut rel_acc_y: f64 = 0.0;
     let mut last_rel_send = Instant::now() - Duration::from_secs(1);
-    let mut grab_keys = false;
+    let mut grab_keys = true;
     let mut gamepad_on = false;
+    let mut encoder_reports = false;
     let mut active_codec = VideoCodec::TileJpeg;
-    let mut active_backend = EncoderBackend::Lz4Fallback;
+    let mut active_backend = None;
     let mut diag_samples = std::collections::VecDeque::<SessionDiagSample>::with_capacity(45);
     let mut last_diag_sample = None::<Instant>;
     let mut last_peer_telemetry = None::<Instant>;
@@ -3404,6 +3451,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
 
     macro_rules! push_hud {
         () => {
+            grab_sys_keys_flag.store(grab_keys && !menu_open && !files_open, Ordering::Release);
             if hud_loaded {
                 if let Some(ref h_ui) = hud {
                 let c_lbl = codec_detail_label(active_codec, active_backend);
@@ -3411,6 +3459,8 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     host: &remote_host_name,
                     codec: &c_lbl,
                     codec_pref: &codec_pref_label,
+                    lossless_available: encoder_reports && !view_only
+                        && (link_mode_label.contains("局域网") || link_mode_label == "本机回环"),
                     stats: hud_stats,
                     stretch,
                     view_only,
@@ -3430,6 +3480,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     audio_vol,
                     compat_gdi,
                     fps_mouse,
+                    mouse_gain,
                     grab_keys,
                     gamepad_on,
                 });
@@ -3467,12 +3518,16 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
     // Deliberately do NOT evaluate_script here (before event_loop.run). The HUD sends
     // "hud_ready" from the page itself; that handler performs the first state push safely.
 
+    info!("viewer startup event_loop");
     event_loop.run(move |event, _, control_flow| {
         let _keep_window = &window;
         let _keep_single_instance = &single_instance_guard;
         let _keep_timer = &_timer_guard;
+        if fps_mouse || auto_rel_mouse || view_only || menu_open || files_open || alert_open {
+            pointer.reset();
+        }
         let has_pending_rel = (fps_mouse || auto_rel_mouse)
-            && (rel_acc_x.abs() >= 1.0 || rel_acc_y.abs() >= 1.0);
+            && (rel_acc_x.abs() >= 100.0 || rel_acc_y.abs() >= 100.0);
         if has_pending_rel || pending_mouse.is_some() {
             *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(4));
         } else if audio_prefs_dirty {
@@ -3485,13 +3540,11 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
 
         macro_rules! flush_rel_mouse {
             ($force:expr) => {{
-                let rx = rel_acc_x.trunc() as i32;
-                let ry = rel_acc_y.trunc() as i32;
-                if (rx != 0 || ry != 0)
+                if (rel_acc_x.abs() >= 100.0 || rel_acc_y.abs() >= 100.0)
                     && ($force || last_rel_send.elapsed() >= Duration::from_millis(4))
                 {
-                    rel_acc_x -= rx as f64;
-                    rel_acc_y -= ry as f64;
+                    let rx = crate::remote_mouse::take_counts(&mut rel_acc_x);
+                    let ry = crate::remote_mouse::take_counts(&mut rel_acc_y);
                     last_rel_send = Instant::now();
                     send_mouse_rel_fast(&active_conn, &ctrl_tx, rx, ry);
                 }
@@ -3894,6 +3947,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     }
                 }
                 ViewerEvent::AwaitingFrame { epoch, host } => {
+                    encoder_reports = false;
                     waiting_epoch = Some(epoch);
                     set_viewer_phase(&window, ViewerPhase::WaitingForFrame);
                     if !host.is_empty() {
@@ -3928,6 +3982,15 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     active_backend = b;
                     push_hud!();
                     push_stats!();
+                }
+                ViewerEvent::EncoderReport(codec, backend) => {
+                    let first_report = !encoder_reports;
+                    encoder_reports = true;
+                    if active_codec == codec && (first_report || active_backend != Some(backend)) {
+                        active_backend = Some(backend);
+                        push_hud!();
+                        push_stats!();
+                    }
                 }
                 ViewerEvent::StatsReady => {
                     stats_loaded = true;
@@ -4098,6 +4161,40 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                 } => {
                     if let Some(ref h_ui) = hud {
                         h_ui.push_file_list(&rel_path, &entries, error.as_deref());
+                    }
+                }
+                #[cfg(windows)]
+                ViewerEvent::GrabbedKey { vk, scan, down } => {
+                    if down {
+                        if view_only || !grab_keys || menu_open || files_open
+                            || !viewer_focused_flag.load(Ordering::Acquire) { return; }
+                        pressed_keys.insert((vk, scan));
+                    } else if !pressed_keys.remove(&(vk, scan)) {
+                        return;
+                    }
+                    let _ = ctrl_tx.send(ControlMsg::KeyEvent { vk, scan, down });
+                }
+                #[cfg(windows)]
+                ViewerEvent::RemoteScreenshot => {
+                    use tao::platform::windows::WindowExtWindows;
+                    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+                    if !view_only && grab_keys && !menu_open && !files_open && viewer_focused_flag.load(Ordering::Acquire)
+                        && unsafe { GetForegroundWindow() as isize } == window.hwnd()
+                        && !pressed_keys.contains(&(0x41, 0x1e))
+                    {
+                        // The hook can run before Tao dispatches the modifier events.
+                        // Pair only missing modifiers, leaving real held keys untouched.
+                        let ctrl = !pressed_keys.iter().any(|&(vk, _)| matches!(vk, 0xa2 | 0xa3));
+                        let alt = !pressed_keys.iter().any(|&(vk, _)| matches!(vk, 0xa4 | 0xa5));
+                        let key = |vk, scan, down| {
+                            let _ = ctrl_tx.send(ControlMsg::KeyEvent { vk, scan, down });
+                        };
+                        if ctrl { key(0xa2, 0x1d, true); }
+                        if alt { key(0xa4, 0x38, true); }
+                        key(0x41, 0x1e, true);
+                        key(0x41, 0x1e, false);
+                        if alt { key(0xa4, 0x38, false); }
+                        if ctrl { key(0xa2, 0x1d, false); }
                     }
                 }
                 ViewerEvent::Toast(msg) => {
@@ -4327,6 +4424,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             refocus_viewer = false;
                         }
                         "hud_ready" => {
+                            info!("viewer startup toolbar_ready");
                             hud_loaded = true;
                             if let Some(ref h_ui) = hud {
                                 h_ui.ready.store(true, Ordering::Release);
@@ -4538,11 +4636,16 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             refocus_viewer = false;
                         }
                         "set_codec" => {
-                            if arg == "hevc" && !client_hevc_hw {
+                            if arg == "lz4" && (view_only || !encoder_reports ||
+                                !(link_mode_label.contains("局域网") || link_mode_label == "本机回环")) {
+                                let _ = proxy_ev.send_event(ViewerEvent::Toast(
+                                    "无损模式需新版被控端、单人控制和局域网直连".into()));
+                                refocus_viewer = false;
+                            } else if arg == "hevc" && !client_hevc_hw {
                                 toast_open = true;
                                 if let Some(ref h_ui) = hud {
                                     h_ui.reposition(&window, cur_layout!());
-                                    h_ui.show_toast("本机未检测到 Windows HEVC 硬解扩展，已自动保持 H.264 硬编");
+                                    h_ui.show_toast("本机未检测到 HEVC 硬解支持，保留当前编码");
                                 }
                                 refocus_viewer = false;
                             } else {
@@ -4551,6 +4654,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                                     "hevc" => VideoCodec::Hevc,
                                     "h264" => VideoCodec::H264,
                                     "tile" => VideoCodec::TileJpeg,
+                                    "lz4" => VideoCodec::Lz4Bgra,
                                     _ => {
                                         if client_hevc_hw {
                                             VideoCodec::Hevc
@@ -4582,6 +4686,22 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                                 } else {
                                     "已恢复默认 DXGI 高性能采集"
                                 });
+                            }
+                            push_hud!();
+                            refocus_viewer = false;
+                        }
+                        "desktop_gain" | "game_gain" | "reset_gain" => {
+                            let value = arg.parse::<u32>().unwrap_or(100);
+                            match action.as_str() {
+                                "desktop_gain" => mouse_gain.desktop = value.clamp(25, 300),
+                                "game_gain" => mouse_gain.game = value.clamp(10, 300),
+                                _ => mouse_gain = Default::default(),
+                            }
+                            pointer.reset();
+                            rel_acc_x = 0.0;
+                            rel_acc_y = 0.0;
+                            if let Err(e) = mouse_gain.save(&gain_path) {
+                                warn!("viewer mouse preferences: {e}");
                             }
                             push_hud!();
                             refocus_viewer = false;
@@ -4619,7 +4739,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             if let Some(ref h_ui) = hud {
                                 h_ui.reposition(&window, cur_layout!());
                                 h_ui.show_toast(if grab_keys {
-                                    "组合键透传已开启（聚焦时 Win / Alt+Tab 发往远端）"
+                                    "组合键透传已开启（聚焦时 Win、Alt+Tab、Ctrl+Alt+A 发往远端）"
                                 } else {
                                     "组合键透传已关闭"
                                 });
@@ -4773,6 +4893,11 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         "set_quality" => {
                             if let Ok(q) = arg.parse::<u8>() {
                                 quality_mode = q.min(4);
+                                // The MF paths accept NV12. Only TileJpeg honors 4:4:4.
+                                if quality_mode == 4 {
+                                    codec_pref_label = "tile".into();
+                                    let _ = ctrl_tx.send(ControlMsg::SetPreferCodec { codec: VideoCodec::TileJpeg });
+                                }
                                 let _ = ctrl_tx.send(ControlMsg::SetStreamParams {
                                     width: u32::MAX,
                                     height: u32::MAX,
@@ -4784,7 +4909,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                                     1 => "流畅模式（低带宽高帧率）",
                                     2 => "均衡模式",
                                     3 => "超清模式",
-                                    4 => "原画 4:4:4 真彩模式",
+                                    4 => "文字优先（TileJpeg 4:4:4）",
                                     _ => "智能自适应模式",
                                 };
                                 toast_open = true;
@@ -5036,59 +5161,11 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         window.set_focus();
                     }
                 }
-                ViewerEvent::Clipboard(text) => {
-                    let h = clipboard::text_hash(&text);
-                    last_clip_hash.store(h, Ordering::Relaxed);
-                    match clipboard::write_text(&text) {
-                        Ok(()) => {
-                            remote_clip_seq.store(clipboard::sequence(), Ordering::Release);
-                            remote_clip_ms.store(now_us() / 1000, Ordering::Release);
-                        }
-                        Err(e) => warn!("viewer: clipboard write failed: {e}"),
-                    }
-                }
-                ViewerEvent::ClipboardImage(jpeg) => {
-                    let h = clipboard::bytes_hash(&jpeg);
-                    last_img_clip_hash.store(h, Ordering::Relaxed);
-                    match clipboard::write_image_jpeg(&jpeg) {
-                        Ok(()) => {
-                            remote_clip_seq.store(clipboard::sequence(), Ordering::Release);
-                            remote_clip_ms.store(now_us() / 1000, Ordering::Release);
-                        }
-                        Err(e) => warn!("viewer: clipboard image write failed: {e}"),
-                    }
-                }
-                ViewerEvent::ClipboardFiles(files) => {
-                    let label = if files.len() == 1 {
-                        files[0].0.clone()
-                    } else if !files.is_empty() {
-                        format!("{} 等 {} 个文件", files[0].0, files.len())
-                    } else {
-                        String::new()
-                    };
-                    match clipboard::stage_clipboard_files(&files) {
-                        Ok(paths) => {
-                            let h = clipboard::file_paths_hash(&paths);
-                            last_file_clip_hash.store(h, Ordering::Relaxed);
-                            match clipboard::write_file_paths(&paths) {
-                                Ok(()) => {
-                                    remote_clip_seq
-                                        .store(clipboard::sequence(), Ordering::Release);
-                                    remote_clip_ms.store(now_us() / 1000, Ordering::Release);
-                                    if !label.is_empty() {
-                                        toast_open = true;
-                                        if let Some(ref h_ui) = hud {
-                                            h_ui.reposition(&window, cur_layout!());
-                                            h_ui.show_toast(&format!(
-                                                "远端文件 {label} 已写入剪贴板，本机直接 Ctrl+V 粘贴"
-                                            ));
-                                        }
-                                    }
-                                }
-                                Err(e) => warn!("viewer: CF_HDROP clipboard write failed: {e}"),
-                            }
-                        }
-                        Err(e) => warn!("viewer: stage remote clipboard files failed: {e}"),
+                item @ (ViewerEvent::Clipboard(_) | ViewerEvent::ClipboardImage(_)
+                    | ViewerEvent::ClipboardFiles(_)) => {
+                    if !view_only && incoming_clip.try_send(item).is_err() {
+                        warn!("viewer: clipboard writer busy, incoming update skipped");
+                        let _ = proxy_ev.send_event(ViewerEvent::Toast("剪贴板繁忙，未同步此次内容，请重新复制".into()));
                     }
                 }
                 ViewerEvent::DroppedFiles(paths, at) => {
@@ -5127,8 +5204,8 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             clip_cursor_to_video_center(&window, top_inset_px);
                         }
                     }
-                    rel_acc_x += dx;
-                    rel_acc_y += dy;
+                    rel_acc_x += dx * f64::from(mouse_gain.game);
+                    rel_acc_y += dy * f64::from(mouse_gain.game);
                     flush_rel_mouse!(false);
                 }
             }
@@ -5185,6 +5262,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     }
                 }
                 WindowEvent::Moved(_) => {
+                    pointer.reset();
                     if let Some(ref h_ui) = hud {
                         h_ui.reposition(&window, cur_layout!());
                     }
@@ -5221,7 +5299,9 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         window.set_cursor_visible(false);
                     }
                 }
+                WindowEvent::CursorLeft { .. } => pointer.reset(),
                 WindowEvent::Focused(false) => {
+                    pointer.reset();
                     viewer_focused_flag.store(false, Ordering::Relaxed);
                     let had_fps = fps_mouse;
                     release_all_rel_mouse!();
@@ -5230,6 +5310,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         push_hud!();
                     }
                     image_paste_down = false;
+                    pending_mouse = None;
                     mod_ctrl = false;
                     mod_alt = false;
                     mod_shift = false;
@@ -5270,6 +5351,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                     window.request_redraw();
                 }
                 WindowEvent::Resized(size) => {
+                    pointer.reset();
                     win_w = size.width.max(1);
                     win_h = size.height.max(1);
                     top_inset_px = if is_fullscreen {
@@ -5300,11 +5382,24 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         return;
                     }
                     if position.y < top_inset_px as f64 && pressed_buttons.is_empty() {
+                        pointer.reset();
                         return;
                     }
+                    let pos = (position.x, position.y);
+                    #[cfg(windows)]
+                    let pos = if mouse_gain.desktop != 100 && !menu_open && !files_open && !alert_open
+                        && viewer_focused_flag.load(Ordering::Relaxed) && win_h > top_inset_px
+                        && src_w > 0 && src_h > 0
+                    {
+                        let h = win_h - top_inset_px;
+                        let (x, y, w, h) = if stretch { (0, 0, win_w as i32, h as i32) }
+                            else { fit_viewport(src_w, src_h, win_w, h) };
+                        pointer.adjust(&window, mouse_gain.desktop, (x, y + top_inset_px as i32, w, h))
+                            .unwrap_or(pos)
+                    } else { pos };
                     let (nx, ny) = map_window_pos_to_norm(
-                        position.x,
-                        position.y,
+                        pos.0,
+                        pos.1,
                         src_w,
                         src_h,
                         win_w,
@@ -5430,10 +5525,13 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                             image_paste_down = down;
                             return;
                         }
+                        // A screenshot synced from the host is already there. Forward
+                        // ordinary Ctrl+V instead of recompressing it a second time.
+                        let seq = clipboard::sequence();
                         if down && !event.repeat && mod_ctrl && !mod_alt && !mod_shift
-                            && !view_only && drop_cap.load(Ordering::Acquire) && clipboard::has_bitmap() {
+                            && !view_only && drop_cap.load(Ordering::Acquire)
+                            && !clipboard::is_own_write(seq) && clipboard::has_bitmap() {
                             image_paste_down = true;
-                            let seq = clipboard::sequence();
                             if paste_tx.try_send(seq).is_ok() {
                                 paste_seq.store(seq, Ordering::Release);
                             } else {
@@ -5714,9 +5812,10 @@ fn spawn_sys_key_hook(
     focused_flag: Arc<AtomicBool>,
     view_only_flag: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
-    ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
+    proxy: tao::event_loop::EventLoopProxy<ViewerEvent>,
 ) {
     use std::sync::OnceLock;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetForegroundWindow, PeekMessageW, SetWindowsHookExW,
@@ -5725,19 +5824,21 @@ fn spawn_sys_key_hook(
     };
 
     struct HookCtx {
+        proxy: tao::event_loop::EventLoopProxy<ViewerEvent>,
+        screenshot: AtomicBool,
         hwnd: isize,
         grab: Arc<AtomicBool>,
         focused: Arc<AtomicBool>,
         view_only: Arc<AtomicBool>,
-        tx: mpsc::UnboundedSender<ControlMsg>,
     }
     static HOOK_CTX: OnceLock<HookCtx> = OnceLock::new();
     let _ = HOOK_CTX.set(HookCtx {
+        proxy,
+        screenshot: AtomicBool::new(false),
         hwnd: viewer_hwnd,
         grab: grab_flag,
         focused: focused_flag,
         view_only: view_only_flag,
-        tx: ctrl_tx,
     });
 
     unsafe extern "system" fn ll_kbd_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -5751,6 +5852,24 @@ fn spawn_sys_key_hook(
                     let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
                     let vk = kb.vkCode as u16;
                     let alt_down = (kb.flags & 0x20) != 0; // LLKHF_ALTDOWN
+                    // Consume the registered hotkey before Windows dispatches it locally.
+                    // Never register it globally. Ignore repeats until the physical A is up.
+                    if vk == 0x41 {
+                        let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+                        if !down {
+                            if ctx.screenshot.swap(false, Ordering::Relaxed) { return 1; }
+                        } else if ctx.screenshot.load(Ordering::Relaxed) {
+                            return 1;
+                        } else if (alt_down || GetAsyncKeyState(0x12) < 0)
+                            && GetAsyncKeyState(0x11) < 0 && GetAsyncKeyState(0x10) >= 0
+                            && GetAsyncKeyState(0x41) >= 0
+                        {
+                            if !ctx.screenshot.swap(true, Ordering::Relaxed) {
+                                let _ = ctx.proxy.send_event(ViewerEvent::RemoteScreenshot);
+                            }
+                            return 1;
+                        }
+                    }
                     let intercept =
                         vk == 0x5B || vk == 0x5C || (alt_down && (vk == 0x09 || vk == 0x1B));
                     if intercept {
@@ -5759,10 +5878,12 @@ fn spawn_sys_key_hook(
                         if down || up {
                             let ext = if (kb.flags & 0x01) != 0 { 0xE000 } else { 0 };
                             let scan = (kb.scanCode as u16) | ext;
-                            let _ = ctx.tx.send(ControlMsg::KeyEvent { vk, scan, down });
+                            let _ = ctx.proxy.send_event(ViewerEvent::GrabbedKey { vk, scan, down });
                             return 1;
                         }
                     }
+                } else {
+                    ctx.screenshot.store(false, Ordering::Relaxed);
                 }
             }
         }
@@ -5772,6 +5893,10 @@ fn spawn_sys_key_hook(
     std::thread::spawn(move || unsafe {
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_kbd_proc), std::ptr::null_mut(), 0);
         if hook.is_null() {
+            warn!("viewer: system shortcut forwarding unavailable: {}", std::io::Error::last_os_error());
+            if let Some(ctx) = HOOK_CTX.get() {
+                let _ = ctx.proxy.send_event(ViewerEvent::Toast("系统组合键透传不可用，快捷键可能在本机响应".into()));
+            }
             return;
         }
         let mut msg: MSG = std::mem::zeroed();
@@ -5780,7 +5905,8 @@ fn spawn_sys_key_hook(
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            std::thread::sleep(Duration::from_millis(10));
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjects, QS_ALLINPUT};
+            MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 100, QS_ALLINPUT);
         }
         let _ = UnhookWindowsHookEx(hook);
     });
@@ -6005,8 +6131,35 @@ async fn try_ipv6_hole_punch(
     true
 }
 
+/// Probe only known addresses for this peer, on a separate connection.
+/// A successful test must still be followed by a normal authenticated Hello.
+async fn alternate_route(
+    ep: quinn::Endpoint, active: quinn::Connection, addr: SocketAddr,
+    target: SocketAddr, fallback: Option<SocketAddr>,
+) -> Option<(quinn::Connection, SocketAddr)> {
+    let native = std::env::var("UULITE_NATIVE_V6_CANDIDATE").ok()
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .filter(|a| matches!(a, SocketAddr::V6(v) if uu_net::is_global_unicast_ipv6(*v.ip())));
+    let mut seen = HashSet::from([addr]);
+    for other in [Some(target), fallback, native].into_iter().flatten() {
+        if !seen.insert(other) { continue; }
+        if other.ip().is_loopback() {
+            if !(30001..=30254).contains(&other.port()) { continue; }
+            let (_, tunnel) = crate::et::probe_route(other.port(), 48200).await;
+            if !tunnel.is_some_and(|t| matches!(t.proto.as_str(),
+                "udp" | "udp6" | "quic" | "quic6" | "wg" | "tcp" | "tcp6")) { continue; }
+        }
+        if let Ok(Some(conn)) = tokio::time::timeout(Duration::from_millis(800),
+            crate::link_health::probe(&ep, &active, other)).await {
+            return Some((conn, other));
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn quic_client_loop(
+    switch: Arc<Mutex<crate::link_health::Switch>>,
     target: SocketAddr,
     epoch: u64,
     presented_epoch: Arc<AtomicU64>,
@@ -6022,8 +6175,6 @@ async fn quic_client_loop(
     fb: Arc<Mutex<FrameSlot>>,
     dirty: Arc<AtomicBool>,
     redraw_queued: Arc<AtomicBool>,
-    last_clip_hash: Arc<AtomicU64>,
-    last_img_clip_hash: Arc<AtomicU64>,
     host_clip_files_capable: Arc<AtomicBool>,
     host_drag_capable: Arc<AtomicBool>,
     drop_cap: Arc<AtomicBool>,
@@ -6040,11 +6191,17 @@ async fn quic_client_loop(
     ack_tx: mpsc::UnboundedSender<ControlMsg>,
     proxy: tao::event_loop::EventLoopProxy<ViewerEvent>,
 ) -> Result<()> {
-    let (endpoint, local_ep_addr, client_punch_sock) = uu_net::create_quic_endpoint_with_punch(0)?;
     let dial_started = Instant::now();
-    let (conn, active_target) = dial_session(
-        &endpoint, &client_punch_sock, local_ep_addr.port(), target, opts.fallback, &room_secret
-    ).await?;
+    let prepared = switch.lock().ok().and_then(|mut s| s.next.take());
+    let (endpoint, conn, active_target) = if let Some(next) = prepared.filter(|p| p.1.close_reason().is_none()) {
+        next
+    } else {
+        let (ep, local, sock) = uu_net::create_quic_endpoint_with_punch(0)?;
+        let (conn, addr) = dial_session(
+            &ep, &sock, local.port(), target, opts.fallback, &room_secret
+        ).await?;
+        (ep, conn, addr)
+    };
     info!("direct QUIC handshake complete route={} elapsed_ms={} rtt_ms={}",
         uu_proto::classify_link_addr(&active_target), dial_started.elapsed().as_millis(),
         conn.rtt().as_millis());
@@ -6064,6 +6221,10 @@ async fn quic_client_loop(
     // cleanly for single-controller locking while letting the exact same PC recover after a blip.
     let client_id = crate::service::hwid();
     let cur_view_only = view_only_flag.load(Ordering::Relaxed);
+    let virtual_display = std::env::var("UULITE_VIRTUAL_DISPLAY").as_deref() == Ok("1");
+    if virtual_display {
+        write_frame(&mut send, &ControlMsg::VirtualDisplayRequest).await?;
+    }
     let prefer_codec = if client_hevc_hw {
         VideoCodec::Hevc
     } else {
@@ -6086,10 +6247,14 @@ async fn quic_client_loop(
     )
     .await?;
 
-    let welcome: ControlMsg = tokio::time::timeout(Duration::from_secs(12), read_frame(&mut recv))
+    let welcome: ControlMsg = tokio::time::timeout(Duration::from_secs(if virtual_display { 30 } else { 12 }), read_frame(&mut recv))
         .await
         .map_err(|_| anyhow::anyhow!("[PRE_WELCOME] timed out waiting for host"))?
-        .map_err(|e| anyhow::anyhow!("[PRE_WELCOME] {e}"))?;
+        .map_err(|e| if virtual_display {
+            anyhow::anyhow!("host rejected session: VDD|未收到虚拟屏请求的响应。请确认被控端已更新并启用无屏主机支持。")
+        } else {
+            anyhow::anyhow!("[PRE_WELCOME] {e}")
+        })?;
     let (init_w, init_h, codec) = match welcome {
         ControlMsg::Welcome {
             host_name,
@@ -6104,7 +6269,7 @@ async fn quic_client_loop(
                 host_name, width, height, fps, codec, backend
             );
             let _ = proxy.send_event(ViewerEvent::AwaitingFrame { epoch, host: host_name.clone() });
-            let _ = proxy.send_event(ViewerEvent::CodecInfo(codec, backend));
+            let _ = proxy.send_event(ViewerEvent::CodecInfo(codec, Some(backend)));
             let _ = proxy.send_event(ViewerEvent::Geometry(width, height));
             (width, height, codec)
         }
@@ -6144,6 +6309,23 @@ async fn quic_client_loop(
         let conn = conn.clone();
         let decoded = first_frame_decoded.clone();
         let timed_out = first_frame_timed_out.clone();
+        let refresh = ctrl_tx.clone();
+        let mut retry_stop = stop_rx.clone();
+        let retry_decoded = first_frame_decoded.clone();
+        let retry_conn = conn.clone();
+        tokio::spawn(async move {
+            for delay in [1500, 3500] {
+                tokio::select! {
+                    _ = retry_stop.changed() => break,
+                    _ = retry_conn.closed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(delay)) => {
+                        if retry_decoded.load(Ordering::Acquire) { break; }
+                        info!("viewer: waiting for initial decode, requesting a fresh keyframe");
+                        if refresh.send(ControlMsg::RequestKeyframe).is_err() { break; }
+                    }
+                }
+            }
+        });
         tokio::spawn(async move {
             tokio::select! {
                 _ = stop.changed() => {}
@@ -6153,6 +6335,7 @@ async fn quic_client_loop(
                     let decoded = decoded.load(Ordering::Acquire);
                     let minimized = viewer_window.upgrade().is_some_and(|window| window.is_minimized());
                     if !first_frame_deadline_satisfied(epoch, presented, decoded, minimized) {
+                        warn!("viewer: first frame timeout epoch={epoch} decoded={decoded} presented_epoch={presented} minimized={minimized}");
                         timed_out.store(true, Ordering::Release);
                         conn.close(2u32.into(), b"first_frame_timeout");
                     }
@@ -6265,6 +6448,7 @@ async fn quic_client_loop(
             if !matches!(
                 m,
                 ControlMsg::MouseMove { .. }
+                    | ControlMsg::ClipboardText { .. }
                     | ControlMsg::MouseRelative { .. }
                     | ControlMsg::MouseButton { .. }
                     | ControlMsg::MouseWheel { .. }
@@ -6282,7 +6466,9 @@ async fn quic_client_loop(
                 return;
             }
         }
-        let mut trailing_ack: Option<(u64, tokio::time::Instant)> = None;
+        // Coalesce while frames arrive. A burst on the return path can
+        // otherwise lose the whole credit window including the 24ms tail.
+        let mut trailing_ack: Option<(u64, tokio::time::Instant, usize)> = None;
         loop {
             tokio::select! {
                 biased;
@@ -6314,7 +6500,7 @@ async fn quic_client_loop(
                             pkt[2..10].copy_from_slice(&seq.to_le_bytes());
                             let _ = conn_wr.send_datagram(pkt.to_vec().into());
                             trailing_ack =
-                                Some((seq, tokio::time::Instant::now() + Duration::from_millis(24)));
+                                Some((seq, tokio::time::Instant::now() + Duration::from_millis(24), 0));
                             continue;
                         }
                         msg = ControlMsg::FrameAck { seq };
@@ -6324,19 +6510,22 @@ async fn quic_client_loop(
                     }
                 }
                 _ = async {
-                    if let Some((_, deadline)) = trailing_ack {
+                    if let Some((_, deadline, _)) = trailing_ack {
                         tokio::time::sleep_until(deadline).await;
                     } else {
                         std::future::pending::<()>().await;
                     }
                 } => {
-                    if let Some((seq, _)) = trailing_ack.take() {
+                    if let Some((seq, _, n)) = trailing_ack.take() {
                         if fast_ack_wr.load(Ordering::Acquire) {
                             let mut pkt = [0u8; 10];
                             pkt[0] = b'U';
                             pkt[1] = b'K';
                             pkt[2..10].copy_from_slice(&seq.to_le_bytes());
                             let _ = conn_wr.send_datagram(pkt.to_vec().into());
+                            if let Some(ms) = uu_net::video_rate::ack_retry_ms(n) {
+                                trailing_ack = Some((seq, tokio::time::Instant::now() + Duration::from_millis(ms), n + 1));
+                            }
                         }
                     }
                 }
@@ -6409,6 +6598,7 @@ async fn quic_client_loop(
                 }
                 let _ = conn_cap.send_datagram(transfer::DROP_CAP.to_vec().into());
                 let _ = conn_cap.send_datagram(transfer::CAP.to_vec().into());
+                let _ = conn_cap.send_datagram(crate::log_bundle::CAP.to_vec().into());
                 let _ = conn_cap.send_datagram(uu_proto::fec::CAP_PROBE_V3.to_vec().into());
                 let _ = conn_cap.send_datagram(uu_proto::fec::CAP_PROBE_V2.to_vec().into());
                 let _ = conn_cap.send_datagram(uu_proto::fec::FEC_CAP_PROBE.to_vec().into());
@@ -6425,6 +6615,7 @@ async fn quic_client_loop(
     let drops_dg = fec_queue_drops.clone();
     let decode_wait_us = Arc::new(AtomicU64::new(0));
     let wait_st = decode_wait_us.clone();
+    let (health_tx, mut health_rx) = tokio::sync::watch::channel(None);
     let conn_dgram = conn.clone();
     let audio_rx_player = audio_player.clone();
     let dgram_proxy = proxy.clone();
@@ -6435,6 +6626,7 @@ async fn quic_client_loop(
     let rtt_dg = rtt_ms.clone();
     let jit_dg = rtt_jitter_x10.clone();
     let ctrl_rx_dg = last_ctrl_rx_us.clone();
+    let log_bundle_sent = Arc::new(AtomicBool::new(false));
     let mut audio_stop = stop_rx.clone();
     tokio::spawn(async move {
         let mut prev_udp_rtt: Option<u64> = None;
@@ -6447,12 +6639,41 @@ async fn quic_client_loop(
                 dg = conn_dgram.read_datagram() => {
                     match dg {
                         Ok(bytes) => {
-                            if bytes.as_ref() == transfer::DROP_CAP {
+                            if let Some((codec, backend)) = crate::link_health::parse_encoder(&bytes) {
+                                let _ = dgram_proxy.send_event(ViewerEvent::EncoderReport(codec, backend));
+                            } else if let Some(reply) = crate::link_health::parse_reply(&bytes) {
+                                health_tx.send_if_modified(|last| {
+                                    if last.is_some_and(|(n, _)| n >= reply.0) { return false; }
+                                    *last = Some(reply);
+                                    true
+                                });
+                            } else if bytes.as_ref() == transfer::DROP_CAP {
                                 file_cap.store(true, Ordering::Release);
                                 bulk_uni_dg.store(true, Ordering::Release);
                                 drop_cap.store(true, Ordering::Release);
                             } else if bytes.as_ref() == transfer::CAP {
                                 file_cap.store(true, Ordering::Release);
+                            } else if bytes.as_ref() == crate::log_bundle::CAP {
+                                if !log_bundle_sent.swap(true, Ordering::AcqRel) {
+                                    let conn_log = conn_dgram.clone();
+                                    let proxy_log = dgram_proxy.clone();
+                                    tokio::spawn(async move {
+                                        match crate::log_bundle::exchange_viewer(&conn_log).await {
+                                            Ok(saved) => {
+                                                let mb = saved.total_bytes as f64 / (1024.0 * 1024.0);
+                                                let note = if saved.truncated_any {
+                                                    format!("已接收对端日志 ({mb:.2} MB，部分超大文件取尾部)")
+                                                } else {
+                                                    format!("已接收对端全部日志 ({mb:.2} MB)")
+                                                };
+                                                let _ = proxy_log.send_event(ViewerEvent::Toast(note));
+                                            }
+                                            Err(e) => {
+                                                warn!("viewer: full log exchange failed: {e}");
+                                            }
+                                        }
+                                    });
+                                }
                             } else if bytes.as_ref() == uu_proto::fec::CAP_PROBE_V3 {
                                 clip_files_dg.store(true, Ordering::Release);
                                 if !bulk_uni_dg.swap(true, Ordering::AcqRel) {
@@ -6560,8 +6781,6 @@ async fn quic_client_loop(
     let tel_in = latest_host_tel.clone();
     let ctrl_rx_in = last_ctrl_rx_us.clone();
     let proxy_in = proxy.clone();
-    let clip_hash_in = last_clip_hash.clone();
-    let img_clip_hash_in = last_img_clip_hash.clone();
     let rtt_in = rtt_ms.clone();
     let jitter_in = rtt_jitter_x10.clone();
     let file_rel_in = last_file_rel.clone();
@@ -6573,12 +6792,10 @@ async fn quic_client_loop(
             match msg {
                 ControlMsg::ClipboardText { text } => {
                     info!("viewer: received remote clipboard ({} bytes)", text.len());
-                    clip_hash_in.store(clipboard::text_hash(&text), Ordering::Relaxed);
                     let _ = proxy_in.send_event(ViewerEvent::Clipboard(text));
                 }
                 ControlMsg::ClipboardImage { jpeg } => {
                     info!("viewer: received remote clipboard image ({} bytes)", jpeg.len());
-                    img_clip_hash_in.store(clipboard::bytes_hash(&jpeg), Ordering::Relaxed);
                     let _ = proxy_in.send_event(ViewerEvent::ClipboardImage(jpeg));
                 }
                 ControlMsg::ClipboardFiles { files } => {
@@ -6675,6 +6892,8 @@ async fn quic_client_loop(
     let stat_cur_w = Arc::new(AtomicU32::new(init_w));
     let stat_cur_h = Arc::new(AtomicU32::new(init_h));
     let stat_last_frame_us = Arc::new(AtomicU64::new(now_us()));
+    let last_received = Arc::new(AtomicU64::new(now_us()));
+    let rx_clock = last_received.clone();
     let stat_fec_rec = Arc::new(AtomicU64::new(0));
     let stat_fec_awaiting_idr = Arc::new(AtomicBool::new(false));
     let stat_fec_pending = Arc::new(AtomicU32::new(0));
@@ -6706,6 +6925,8 @@ async fn quic_client_loop(
         let ctrl_st_tx = ctrl_tx.clone();
         let tel_st = latest_host_tel.clone();
         let link_st = link_label.to_string();
+        let fallback = opts.fallback;
+        let ep = endpoint.clone();
         let proxy_st = proxy.clone();
         let mut st_stop = stop_rx.clone();
         tokio::spawn(async move {
@@ -6717,6 +6938,14 @@ async fn quic_client_loop(
             let mut baseline_rtt: Option<u64> = None;
             let mut high_rtt_streak: u32 = 0;
             let mut last_stall_log_s: u64 = 0;
+            let mut reverse = crate::link_health::Loss::default();
+            let initial = conn_st.stats();
+            reverse.delta(&initial);
+            let mut silence = crate::link_health::RxSilence::new(initial.udp_rx.datagrams, session_start);
+            let mut path_watch = crate::link_health::PathWatch::default();
+            let mut tick = 0u32;
+            let mut next_probe = Instant::now();
+            let mut probe = None::<tokio::task::JoinHandle<Option<(quinn::Connection, SocketAddr)>>>;
             loop {
                 tokio::select! {
                     _ = st_stop.changed() => {
@@ -6743,6 +6972,21 @@ async fn quic_client_loop(
                         let ht = tel_st.lock().map(|g| g.clone()).unwrap_or_default();
 
                         let awaiting_idr = fec_await_st.load(Ordering::Relaxed);
+                        // A peer can disappear with zero declared QUIC loss. Do not
+                        // wait for the 12 s startup grace if even pings stop arriving.
+                        let qs = conn_st.stats();
+                        let now = Instant::now();
+                        silence.observe(qs.udp_rx.datagrams, now);
+                        let rx_age = now_us().saturating_sub(rx_clock.load(Ordering::Relaxed)) / 1000;
+                        let switching = mode_sw_st.load(Ordering::Relaxed);
+                        let blocked = bulk_up_st.load(Ordering::Acquire)
+                            || (switching > 0 && now_us().saturating_div(1000).saturating_sub(switching) < 3000);
+                        if silence.blackout(now, bt, ctrl_age_ms, rx_age, blocked) {
+                            warn!("viewer: no incoming QUIC packets, control or video on {} for 4s, reconnecting", link_st);
+                            fast_rec_st.store(true, Ordering::Release);
+                            conn_st.close(2u32.into(), b"rx_blackout");
+                            break;
+                        }
                         // Active stall-breaker: if video has been silent >= 2s while control link is
                         // alive and either host is actively capturing OR FEC is waiting for an IDR,
                         // proactively poke RequestKeyframe!
@@ -6821,7 +7065,45 @@ async fn quic_client_loop(
                         } else {
                             0.0
                         };
-                        let qs = conn_st.stats();
+                        let reverse_sample = reverse.delta(&qs);
+                        tick = tick.saturating_add(1);
+                        let feedback = crate::link_health::Feedback {
+                            tick, reverse: reverse_sample, rx, decoded: dfps, presented: pres_n,
+                            decode_us: (dec_ms * 1000.0) as u32, present_us: (pres_ms * 1000.0) as u32,
+                            age: rx_age.min(u32::MAX as u64) as u32,
+                        };
+                        let _ = conn_st.send_datagram(feedback.bytes().into());
+                        let forward = *health_rx.borrow_and_update();
+                        let impaired = bt > 0 && (awaiting_idr || (ht.capture_fps >= 5.0 &&
+                            (rx_age > 240 || (rx as f32) < ht.capture_fps * 0.65)));
+                        let bad = path_watch.observe(tick, forward, reverse_sample, impaired, blocked);
+                        if !bad {
+                            if let Some(task) = probe.take() { task.abort(); }
+                        } else if probe.as_ref().is_some_and(|p| p.is_finished()) {
+                            if let Ok(Some((next, addr))) = probe.take().unwrap().await {
+                                if next.close_reason().is_none() && conn_st.close_reason().is_none() {
+                                    if let Ok(mut state) = switch.lock() {
+                                        state.next = Some((ep.clone(), next, addr));
+                                        state.last = Some(Instant::now());
+                                        info!("viewer: persistent directional loss on {}, switching to tested {}",
+                                            link_st, uu_proto::classify_link_addr(&addr));
+                                        fast_rec_st.store(true, Ordering::Release);
+                                        conn_st.close(2u32.into(), b"direct_route_change");
+                                        break;
+                                    }
+                                }
+                            }
+                        } else if probe.is_none() && forward.is_some() && Instant::now() >= next_probe
+                            && switch.lock().is_ok_and(|s| s.last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))) {
+                            next_probe = Instant::now() + Duration::from_secs(10);
+                            let endpoint = ep.clone();
+                            let current = conn_st.clone();
+                            probe = Some(tokio::spawn(async move {
+                                tokio::time::timeout(Duration::from_secs(2),
+                                    alternate_route(endpoint, current, active_target, target, fallback))
+                                    .await.ok().flatten()
+                            }));
+                        }
                         let lost_d = qs.path.lost_packets.saturating_sub(prev_lost);
                         prev_lost = qs.path.lost_packets;
                         if rx > 0 {
@@ -6950,11 +7232,9 @@ async fn quic_client_loop(
                     if codec_changed {
                         let _ = dec_proxy.send_event(ViewerEvent::CodecInfo(
                             cur_dec_codec,
-                            if matches!(cur_dec_codec, VideoCodec::H264 | VideoCodec::Hevc) {
-                                EncoderBackend::Nvenc
-                            } else {
-                                EncoderBackend::Lz4Fallback
-                            },
+                            // A frame identifies its codec, never the host's GPU vendor.
+                            matches!(cur_dec_codec, VideoCodec::TileJpeg | VideoCodec::Lz4Bgra)
+                                .then_some(EncoderBackend::Lz4Fallback),
                         ));
                     }
                 }
@@ -7125,6 +7405,7 @@ async fn quic_client_loop(
             let _ = ack_tx.send(ControlMsg::FrameAck { seq: skip_ack });
         }
         for pkt in fec_out.frames {
+            last_received.store(now_us(), Ordering::Relaxed);
             stat_rx_frames.fetch_add(1, Ordering::Relaxed);
             let prev_w = stat_cur_w.swap(pkt.width, Ordering::Relaxed);
             let prev_h = stat_cur_h.swap(pkt.height, Ordering::Relaxed);

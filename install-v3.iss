@@ -82,11 +82,16 @@ Name: "chinesesimplified"; MessagesFile: "installer\ChineseSimplified.isl"
 [Tasks]
 Name: "autostart";     Description: "{cm:AutoStartTask}";       GroupDescription: "{cm:AutoStartGroup}"
 Name: "allowbg";       Description: "{cm:AllowBgTask}";         GroupDescription: "{cm:AutoStartGroup}"; Flags: unchecked
+Name: "headless"; Description: "无屏主机支持（可选，仅被控端需要，预装 x64 虚拟显示驱动）"; GroupDescription: "{cm:AutoStartGroup}"; Flags: unchecked; Check: IsX64OS
 Name: "desktopicon";   Description: "{cm:CreateDesktopIcon}";   GroupDescription: "{cm:AdditionalIcons}"
 Name: "startmenuicon"; Description: "{cm:CreateStartMenuIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "resetconfig";   Description: "{cm:ResetConfigTask}";     GroupDescription: "{cm:UpgradeGroup}"; Flags: unchecked
 
 [Files]
+Source: "{#Src}\vdd\MttVDD.inf"; DestDir: "{tmp}\UULiteVDD"; Tasks: headless; Flags: deleteafterinstall
+Source: "{#Src}\vdd\MttVDD.cat"; DestDir: "{tmp}\UULiteVDD"; Tasks: headless; Flags: deleteafterinstall
+Source: "{#Src}\vdd\MttVDD.dll"; DestDir: "{tmp}\UULiteVDD"; Tasks: headless; Flags: deleteafterinstall
+Source: "installer\vdd\LICENSE.txt"; DestDir: "{app}\licenses"; DestName: "MttVDD-LICENSE.txt"; Flags: ignoreversion
 Source: "{#Src}\uulite.exe";                     DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Src}\WebView2Loader.dll";             DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Src}\easytier-core.exe";              DestDir: "{app}"; Flags: ignoreversion
@@ -113,6 +118,9 @@ Name: "{autodesktop}\UU Lite 远程"; Filename: "{app}\uulite.exe"; WorkingDir: 
 [Registry]
 ; 勾选“开机自启”时写入系统开机启动项（静默最小化到系统托盘，不弹窗打扰）
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "UULite"; ValueData: """{app}\uulite.exe"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
+
+[UninstallDelete]
+Type: files; Name: "{app}\headless.enabled"
 
 [Run]
 ; 完成页默认勾选“立即启动 UU Lite 远程”，以普通登录用户身份拉起客户端；静默安装时自动跳过。
@@ -526,6 +534,22 @@ var
   rc: Integer;
 begin
   if CurStep <> ssPostInstall then Exit;
+
+  // Stage the signed INF only. The authenticated capture pipeline owns the temporary device.
+  DeleteFile(ExpandConstant('{app}\headless.enabled'));
+  if WizardIsTaskSelected('headless') then begin
+    if Exec(ExpandConstant('{sys}\pnputil.exe'),
+        '/add-driver "' + ExpandConstant('{tmp}\UULiteVDD\MttVDD.inf') + '"',
+        '', SW_HIDE, ewWaitUntilTerminated, rc) and ((rc = 0) or (rc = 3010)) then begin
+      if not SaveStringToFile(ExpandConstant('{app}\headless.enabled'), 'MttVDD', False) then
+        SuppressibleMsgBox('无屏主机支持未能启用，请使用管理员权限重新安装。', mbError, MB_OK, IDOK);
+      if rc = 3010 then
+        SuppressibleMsgBox('虚拟显示驱动需要重启系统后生效。', mbInformation, MB_OK, IDOK);
+    end else begin
+      Log('Virtual display driver staging failed, code ' + IntToStr(rc));
+      SuppressibleMsgBox('虚拟显示驱动预装失败，错误码 ' + IntToStr(rc) + '。普通远控仍可使用。', mbError, MB_OK, IDOK);
+    end;
+  end;
 
   EnsureWebView2();
 

@@ -405,3 +405,141 @@ mod tests {
         assert_eq!(link.ceiling(80 * 1024, 95, 55), Some(budget));
     }
 }
+
+/// Additional tail only when newer cumulative ACKs have stopped.
+/// With normal frame delivery each new ACK cancels the previous timer.
+pub fn ack_retry_ms(retry: usize) -> Option<u64> {
+    [42, 72, 122].get(retry).copied()
+}
+
+/// An exhausted credit window is also a gate on capture. Check *before*
+/// waiting for the next frame. Do not shorten the normal deadline unless
+/// QUIC actually declared a burst lost during this interval.
+pub fn credit_deadlines(rtt_ms: u64) -> (u64, u64) {
+    let rtt = rtt_ms.min(400);
+    // Allow a previous keyframe request and the replacement frame to
+    // cross the link (the peer retries after 260 ms on a 48 ms path).
+    ((rtt * 3 + 150).clamp(300, 600), (rtt * 4 + 450).clamp(650, 1200))
+}
+
+/// A keyframe encoded at the pre-outage rate can consume several hundred
+/// milliseconds of the remaining uplink. Cut *before* reopening credit.
+pub fn rescue_rate(live: u32, fps: u32, sent: u64, lost: u64) -> u32 {
+    if fps <= 60 && lost >= 32 && lost.saturating_mul(2) >= sent {
+        live.min(2000)
+    } else {
+        live
+    }
+}
+
+pub fn severe_burst(sent: u64, lost: u64) -> bool {
+    lost >= 12 && lost.saturating_mul(100) >= sent.saturating_mul(30)
+}
+
+/// After a collapse, require multiple clean samples before cautiously
+/// probing back up. Never probe into a growing queue or through a new loss.
+#[derive(Default)]
+pub struct Outage {
+    thin: u8,
+    random_loss: u8,
+    remaining: u8,
+    clean: u8,
+}
+impl Outage {
+    pub fn observe(&mut self, sent: u64, lost: u64) {
+        if severe_burst(sent, lost) {
+            self.remaining = 16;
+            self.clean = 0;
+        } else {
+            self.remaining = self.remaining.saturating_sub(1);
+            self.clean = if lost == 0 && sent >= 20 {
+                self.clean.saturating_add(1)
+            } else { 0 };
+        }
+    }
+    // Estimate delivery in bytes rather than assuming that small frames
+    // have the parity cost of 12-shard frames. Hold across a few samples
+    // so the rate controller can observe the effect of reducing overhead.
+    pub fn measure(&mut self, wire: u64, lost: u64, ms: u64, live: u32) {
+        if wire < 16000 || ms == 0 { return; }
+        let delivered = wire.saturating_sub(lost).saturating_mul(8) / ms;
+        // If shedding parity did not help even at the bitrate floor, the
+        // drops are not tracking load. Restore erasure protection promptly.
+        if self.thin > 0 && live <= 1000 && wire.saturating_mul(8) / ms <= 1450
+            && lost >= wire / 4 {
+            self.thin = 0;
+            self.random_loss = 8;
+        } else if self.random_loss > 0 {
+            self.random_loss -= 1;
+        } else if self.remaining > 0 && live <= 2000
+            && lost >= wire / 4 && (450..1750).contains(&delivered) {
+            self.thin = 6;
+        } else {
+            self.thin = self.thin.saturating_sub(1);
+        }
+    }
+
+    pub fn parity_limit(&self, live: u32, fps: u32, key: bool) -> usize {
+        // At 120fps a 1.2 Mbps payload is ~1250 bytes. A high-loss RS
+        // estimate on two shards can otherwise cost over 6 Mbps and keep
+        // the link congested. Preserve a short burst margin on tiny frames.
+        if fps > 60 {
+            return if self.remaining > 0 && live <= 2400 {
+                3 + usize::from(key)
+            } else { usize::MAX };
+        }
+        if self.thin > 0 && live <= 2000 {
+            if key { 2 } else if live <= 1000 { 0 } else { 1 }
+        } else { usize::MAX }
+    }
+
+    pub fn probe(&self, live: u32, tx: u32, busy: bool, cap: u32) -> Option<u32> {
+        if self.remaining == 0 || self.clean < 3 || busy || live >= 4800 || tx < live * 2 / 3 {
+            return None;
+        }
+        Some((live + (live / 3).min(650)).min(4800).min(cap))
+    }
+}
+
+#[cfg(test)]
+mod outage_tests {
+    use super::*;
+    #[test]
+    fn thin_only_when_delivery_recovers_with_lower_overhead() {
+        let mut state = Outage::default();
+        assert_eq!(state.parity_limit(1200, 120, false), usize::MAX);
+        state.observe(450, 320);
+        assert_eq!(state.parity_limit(1200, 120, false), 3);
+        assert_eq!(state.parity_limit(1200, 120, true), 4);
+        assert_eq!(state.parity_limit(14000, 120, false), usize::MAX);
+        state.measure(320000, 260000, 500, 800);
+        assert_eq!(state.parity_limit(800, 60, false), 0);
+        assert_eq!(state.parity_limit(800, 60, true), 2);
+        state.measure(56000, 42900, 500, 800);
+        assert_eq!(state.parity_limit(800, 60, false), usize::MAX);
+        state.measure(320000, 260000, 500, 800);
+        assert_eq!(state.parity_limit(800, 60, true), usize::MAX);
+    }
+    #[test]
+    fn no_outage_override_on_clean_or_sparse_paths() {
+        assert_eq!(credit_deadlines(48), (300, 650));
+        assert_eq!(rescue_rate(20_000, 60, 100, 76), 2000);
+        assert_eq!(rescue_rate(20_000, 120, 100, 76), 20_000);
+        assert_eq!(rescue_rate(20_000, 60, 100, 4), 20_000);
+        assert_eq!(rescue_rate(800, 60, 100, 95), 800);
+        assert_eq!(credit_deadlines(400), (600, 1200));
+        assert!(!severe_burst(11, 11));
+        assert!(!severe_burst(400, 30));
+        let mut o = Outage::default();
+        for _ in 0..10 { o.observe(120, 0); }
+        assert_eq!(o.probe(800, 800, false, 20000), None);
+        o.observe(2300, 1787);
+        for _ in 0..2 { o.observe(100, 0); }
+        assert_eq!(o.probe(800, 800, false, 20000), None);
+        o.observe(100, 0);
+        assert_eq!(o.probe(800, 800, true, 20000), None);
+        assert_eq!(o.probe(800, 800, false, 900), Some(900));
+        o.observe(100, 1);
+        assert_eq!(o.probe(800, 800, false, 20000), None);
+    }
+}

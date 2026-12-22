@@ -206,7 +206,12 @@ fn pick_adaptive_jpeg(
             }
         }
         // 4 = 原画 4:4:4（真彩无色度压缩，适合文字/代码/设计）
-        4 => (84, SamplingFactor::F_1_1),
+        4 => {
+            // Preserve thin strokes on full refreshes and small text edits.
+            // Keep the old motion budget while scrolling or playing video.
+            let q = if motion_streak == 0 { 94 } else { 84 };
+            (q, SamplingFactor::F_1_1)
+        }
         // 0 = 智能自适应（默认）
         _ => {
             if dirty_tiles <= 12 {
@@ -356,7 +361,11 @@ impl VideoEncoder for TileJpegEncoder {
     }
 
     fn set_quality_mode(&mut self, mode: u8) {
-        self.quality_mode = mode.min(4);
+        let mode = mode.min(4);
+        if self.quality_mode != mode {
+            self.quality_mode = mode;
+            self.force_keyframe();
+        }
     }
 
     fn last_encode_meta(&self) -> (u8, bool, u16) {
@@ -935,11 +944,12 @@ mod tests {
         enc.set_quality_mode(4); // Truecolor 4:4:4
         let _ = enc.encode_bgra(256, 256, &frame).unwrap().unwrap();
         let (q, c444, rects) = enc.last_encode_meta();
-        assert_eq!(q, 84);
+        assert_eq!(q, 94);
+        assert_eq!(pick_adaptive_jpeg(90, 100, 5, 4).0, 84);
         assert!(c444);
         assert!(rects >= 1);
 
-        enc.force_keyframe();
+        // Changing quality must refresh unchanged tiles too.
         enc.set_quality_mode(1); // Smooth 4:2:0
         let _ = enc.encode_bgra(256, 256, &frame).unwrap().unwrap();
         let (q2, c444_2, _) = enc.last_encode_meta();

@@ -1,5 +1,15 @@
 use std::time::Duration;
 
+/// Each host endpoint generates one ephemeral TLS identity. Require a
+/// matching leaf for a warm alternate before sending session credentials.
+pub fn same_server(a: &quinn::Connection, b: &quinn::Connection) -> bool {
+    fn identity(c: &quinn::Connection) -> Option<Vec<rustls::pki_types::CertificateDer<'static>>> {
+        let certs = c.peer_identity()?.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok()?;
+        (!certs.is_empty()).then_some(*certs)
+    }
+    matches!((identity(a), identity(b)), (Some(a), Some(b)) if a[0] == b[0])
+}
+
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(12);
 const SAMPLE_PACKETS: usize = 8;
 const RTT_MARGIN_MS: u64 = 12;

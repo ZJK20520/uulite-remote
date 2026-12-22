@@ -36,6 +36,92 @@ pub fn sequence() -> u32 {
     }
 }
 
+// Track writes at the clipboard boundary, before a drop/paste handler sleeps
+// or another thread starts processing a later clipboard event.
+static OWN_WRITE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn is_own_write(seq: u32) -> bool {
+    seq != 0 && OWN_WRITE.load(std::sync::atomic::Ordering::Acquire) == seq
+}
+
+pub enum Change {
+    Files(Vec<PathBuf>),
+    Text(String),
+    Image(Vec<u8>),
+}
+
+pub struct Watch {
+    seen: u32,
+    pending: u32,
+    attempts: u8,
+}
+
+impl Watch {
+    pub fn start() -> Self {
+        Self { seen: sequence(), pending: 0, attempts: 0 }
+    }
+
+    pub fn changed(&self) -> bool {
+        let seq = sequence();
+        seq != 0 && seq != self.seen
+    }
+
+    fn begin(&mut self, seq: u32, own: u32, enabled: bool) -> bool {
+        if seq == 0 || seq == self.seen { return false; }
+        if !enabled || seq == own {
+            self.seen = seq;
+            return false;
+        }
+        if self.pending != seq {
+            self.pending = seq;
+            self.attempts = 0;
+        }
+        // A busy clipboard is indistinguishable from an unsupported format
+        // at this boundary. Bound retries, and always prefer a newer copy.
+        if self.attempts >= 6 {
+            self.seen = seq;
+            return false;
+        }
+        self.attempts += 1;
+        true
+    }
+
+    pub fn poll(&mut self, enabled: bool, text_only: bool) -> Option<(u32, Change)> {
+        use std::sync::atomic::Ordering;
+        let seq = sequence();
+        if !self.begin(seq, OWN_WRITE.load(Ordering::Acquire), enabled) {
+            return None;
+        }
+        let change = if text_only {
+            Change::Text(read_text()?)
+        } else if let Some(paths) = read_file_paths() {
+            Change::Files(paths)
+        } else if has_bitmap() {
+            Change::Image(read_image_jpeg()?)
+        } else {
+            Change::Text(read_text()?)
+        };
+        if sequence() != seq || is_own_write(seq) { return None; }
+        self.seen = seq;
+        if matches!(&change, Change::Text(t) if t.is_empty()) { return None; }
+        Some((seq, change))
+    }
+}
+
+#[test]
+fn clipboard_watch_retries_and_skips_only_own_sequence() {
+    let mut w = Watch { seen: 8, pending: 0, attempts: 0 };
+    assert!(!w.begin(9, 9, true));
+    assert!(w.begin(10, 9, true));
+    assert!(w.begin(10, 9, true)); // delayed rendering
+    assert!(w.begin(11, 9, true)); // newer copy wins
+    for _ in 0..5 { assert!(w.begin(11, 9, true)); }
+    assert!(!w.begin(11, 9, true));
+    assert!(!w.begin(12, 9, false));
+    assert!(!w.begin(12, 9, true)); // no replay on leaving view-only
+    assert!(w.begin(13, 9, true));
+}
+
 /// Reads UTF-8 text from the Windows clipboard (CF_UNICODETEXT) with 5x retry.
 /// Returns `None` if clipboard is empty, non-text, or exceeds `MAX_CLIP_BYTES`.
 pub fn read_text() -> Option<String> {
@@ -145,6 +231,9 @@ pub fn write_text(text: &str) -> Result<()> {
         })();
 
         let _ = CloseClipboard();
+        if res.is_ok() {
+            OWN_WRITE.store(sequence(), std::sync::atomic::Ordering::Release);
+        }
         res
     }
     #[cfg(not(windows))]
@@ -402,6 +491,9 @@ pub fn write_dib(dib: &[u8]) -> Result<()> {
             Ok(())
         })();
         let _ = CloseClipboard();
+        if res.is_ok() {
+            OWN_WRITE.store(sequence(), std::sync::atomic::Ordering::Release);
+        }
         res
     }
     #[cfg(not(windows))]
@@ -681,6 +773,9 @@ pub fn write_file_paths(paths: &[PathBuf]) -> Result<()> {
             Ok(())
         })();
         let _ = CloseClipboard();
+        if res.is_ok() {
+            OWN_WRITE.store(sequence(), std::sync::atomic::Ordering::Release);
+        }
         res
     }
     #[cfg(not(windows))]

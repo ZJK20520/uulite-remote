@@ -28,14 +28,20 @@ fn read_event(line: &str) -> Option<Event> {
         return None;
     }
     let message = message.strip_prefix("uulite::host: ")?;
-    let (sid, kind, metrics) = if let Some(stats) = message.strip_prefix("host video stats (sid=") {
+    let peer = message.starts_with("peer video stats (sid=");
+    let (sid, kind, metrics) = if let Some(stats) = message.strip_prefix("host video stats (sid=")
+        .or_else(|| message.strip_prefix("peer video stats (sid=")) {
         let (sid, fields) = stats.split_once("): ")?;
         // Reconstruct the displayed payload; no free-form log text reaches the UI.
-        let keys = [
+        let keys: &[(&str, &str)] = if peer { &[
+            ("up_loss", "%"), ("up_sent", ""), ("reverse_loss", "%"), ("reverse_sent", ""),
+            ("rx", ""), ("decoded", ""), ("presented", ""), ("decode_us", ""), ("present_us", ""),
+            ("age", "ms"),
+        ] } else { &[
             ("rtt", "ms"), ("base", "ms"), ("live_kbps", ""),
             ("subscriber_q_max", "ms"), ("ack_wait_max", "ms"),
             ("fec_loss", "%"), ("sent", ""), ("lost_total", ""),
-        ];
+        ] };
         let metrics: Vec<_> = keys.iter().filter_map(|&(key, unit)| {
             let value = fields.split_ascii_whitespace().find_map(|field| {
                 let (name, value) = field.split_once('=')?;
@@ -44,7 +50,7 @@ fn read_event(line: &str) -> Option<Event> {
             Some((key, value))
         }).collect();
         if metrics.is_empty() { return None; }
-        (sid, "video", metrics)
+        (sid, if peer { "receiver" } else { "video" }, metrics)
     } else if let Some(session) = message.strip_prefix("session ") {
         let split = session.find([' ', ':'])?;
         let (sid, action) = session.split_at(split);
@@ -94,6 +100,14 @@ fn collect_events(bytes: &[u8], truncated: bool) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_feedback_only_parses_numeric_fields() {
+        let raw = "2026-12-21T07:24:36.100Z  INFO uulite::host: peer video stats (sid=219): up_loss=95% reverse_loss=2% decoded=11 presented=10 rx=12 age=305ms extra=private";
+        let evt = read_event(raw).unwrap();
+        assert_eq!(evt.kind, "receiver");
+        assert_eq!(evt.metrics, [("up_loss",95),("reverse_loss",2),("rx",12),("decoded",11),("presented",10),("age",305)]);
+    }
 
     #[test]
     fn accepts_incoming_diagnostics_only_and_drops_private_text() {

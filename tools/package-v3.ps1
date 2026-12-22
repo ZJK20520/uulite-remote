@@ -26,6 +26,16 @@ try {
     $cargoToml = Get-Content (Join-Path $repo 'Cargo.toml') -Raw
     $appVer = if ($cargoToml -match '(?m)^\s*version\s*=\s*"([^"]+)"') { $Matches[1] } else { '3.2.0' }
 
+    # Pin the unmodified upstream driver archive. Packaging never stages a driver on the build machine.
+    $vddZip = Join-Path $repo 'installer\vdd\MttVDD-26.12.3-x64.zip'
+    if ((Get-FileHash -LiteralPath $vddZip -Algorithm SHA256).Hash -ne '9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066') {
+        throw 'Virtual display driver archive SHA256 mismatch'
+    }
+    $vddDir = Join-Path $repo 'dist-v3\vdd'
+    Expand-Archive -LiteralPath $vddZip -DestinationPath $vddDir -Force
+    if ((Get-AuthenticodeSignature -FilePath (Join-Path $vddDir 'MttVDD.cat')).Status -ne 'Valid') {
+        throw 'Virtual display driver catalog signature verification failed'
+    }
     $isccArgs = @("/DUU_VER=$appVer")
     $outName = "UULite-v$appVer-Setup.exe"
     if ($Mode -eq 'private') {

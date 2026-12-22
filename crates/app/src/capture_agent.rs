@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -414,26 +414,6 @@ pub async fn run_capture_agent(
     let _timer_guard = TimerPeriodGuard::new();
     input::set_per_monitor_dpi_aware();
     display::keep_display_awake();
-    // Auto-recover ONLY if Windows currently has 0 attached desktop outputs (true headless state).
-    // Never touches resolution or display topology when a monitor is already lit (game-safe!).
-    if display::list_displays().is_empty() {
-        let _ = display::recover_headless_display();
-    }
-    let display_guard = Arc::new(Mutex::new(DisplayModeGuard::apply(
-        want_width,
-        want_height,
-        fps,
-    )));
-    let privacy_guard: Arc<Mutex<Option<PrivacyScreenGuard>>> = Arc::new(Mutex::new(None));
-    let privacy_active = Arc::new(AtomicBool::new(false));
-    let pending_params: Arc<Mutex<Option<(u32, u32, u32, u32, u8)>>> = Arc::new(Mutex::new(None));
-    let pending_monitor: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
-    let pending_force_gdi: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
-    let pending_codec: Arc<Mutex<Option<VideoCodec>>> = Arc::new(Mutex::new(None));
-    let active_mon_rect: Arc<Mutex<(i32, i32, u32, u32)>> =
-        Arc::new(Mutex::new((0, 0, 1920, 1080)));
-    let audio_enabled = Arc::new(AtomicBool::new(true));
-    let audio_bytes_sec = Arc::new(AtomicU64::new(0));
     let stream = TcpStream::connect(format!("127.0.0.1:{port}")).await?;
     let _ = stream.set_nodelay(true);
     let (mut rd, mut wr) = stream.into_split();
@@ -455,6 +435,23 @@ pub async fn run_capture_agent(
     )
     .await?;
 
+    // The service authorizes the request and owns the software device handle.
+    crate::virtual_screen::prepare_agent(&mut rd, &mut wr).await?;
+    let display_guard = Arc::new(Mutex::new(DisplayModeGuard::apply(
+        want_width,
+        want_height,
+        fps,
+    )));
+    let privacy_guard: Arc<Mutex<Option<PrivacyScreenGuard>>> = Arc::new(Mutex::new(None));
+    let privacy_active = Arc::new(AtomicBool::new(false));
+    let pending_params: Arc<Mutex<Option<(u32, u32, u32, u32, u8)>>> = Arc::new(Mutex::new(None));
+    let pending_monitor: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+    let pending_force_gdi: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+    let pending_codec: Arc<Mutex<Option<VideoCodec>>> = Arc::new(Mutex::new(None));
+    let active_mon_rect: Arc<Mutex<(i32, i32, u32, u32)>> =
+        Arc::new(Mutex::new((0, 0, 1920, 1080)));
+    let audio_enabled = Arc::new(AtomicBool::new(true));
+    let audio_bytes_sec = Arc::new(AtomicU64::new(0));
     let force_idr = Arc::new(AtomicBool::new(false));
     let force_idr_in = force_idr.clone();
     // Source-side network credit gate (`seq < permit_seq`): updated live by host from viewer FrameAcks
@@ -462,17 +459,6 @@ pub async fn run_capture_agent(
     let permit_seq = Arc::new(AtomicU64::new(6));
     let permit_in = permit_seq.clone();
     let permit_bg = permit_seq.clone();
-    let last_clip_hash = Arc::new(AtomicU64::new(0));
-    let last_clip_in = last_clip_hash.clone();
-    let last_img_clip_hash = Arc::new(AtomicU64::new(0));
-    let last_img_clip_in = last_img_clip_hash.clone();
-    let last_file_clip_hash = Arc::new(AtomicU64::new(0));
-    let last_file_clip_in = last_file_clip_hash.clone();
-    // Sequence + timestamp echo guard breaks lossy JPEG & CF_HDROP clipboard ping-pong loops.
-    let remote_clip_seq = Arc::new(AtomicU32::new(0));
-    let remote_clip_seq_in = remote_clip_seq.clone();
-    let remote_clip_ms = Arc::new(AtomicU64::new(0));
-    let remote_clip_ms_in = remote_clip_ms.clone();
 
     // Strictly decouple video (capacity 1 = ZERO stale-frame queue!) from control & audio
     // so video never builds a 24-frame backlog and never blocks cursor/telemetry/audio.
@@ -514,36 +500,32 @@ pub async fn run_capture_agent(
     let inj_mon_rect = active_mon_rect.clone();
     let mut prepared_drop = None;
     let (drop_tx, drop_rx) = std::sync::mpsc::sync_channel::<(crate::drop_target::Target, String)>(16);
-    let drop_seq = remote_clip_seq_in.clone();
-    let drop_ms = remote_clip_ms_in.clone();
     std::thread::spawn(move || {
         attach_input_desktop();
         while let Ok((target, path)) = drop_rx.recv() {
-            if target.deliver(std::path::Path::new(&path)) {
-                drop_seq.store(clipboard::sequence(), Ordering::Release);
-                drop_ms.store(now_us() / 1000, Ordering::Release);
-            }
+            let _ = target.deliver(std::path::Path::new(&path));
         }
     });
-    // Serialize clipboard decode off the input thread. A burst of screenshots
-    // must not create an unbounded number of full-sized bitmap allocations.
-    let (image_tx, image_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, Option<usize>)>(2);
-    let remote_clip_seq_in_image = remote_clip_seq_in.clone();
-    let remote_clip_ms_in_image = remote_clip_ms_in.clone();
+    // Preserve receive order across formats: a slow screenshot must not overwrite
+    // a newer text copy. No file I/O or image decoding on the input thread.
+    let (write_tx, write_rx) = std::sync::mpsc::sync_channel::<(
+        ControlMsg, usize, std::sync::mpsc::Sender<bool>,
+    )>(3);
+    let writer_stop = stop_flag.clone();
     std::thread::spawn(move || {
         attach_input_desktop();
-        while let Ok((jpeg, focus)) = image_rx.recv() {
-            let written = match focus {
-                Some(hwnd) => crate::drop_target::paste_image(&jpeg, hwnd),
-                None => clipboard::write_image_jpeg(&jpeg).is_ok(),
+        while let Ok((msg, focus, done)) = write_rx.recv() {
+            if writer_stop.load(Ordering::Acquire) { break; }
+            let written = match msg {
+                ControlMsg::ClipboardText { text } => clipboard::write_text(&text).is_ok(),
+                ControlMsg::ClipboardFiles { files } => clipboard::stage_clipboard_files(&files)
+                    .and_then(|paths| clipboard::write_file_paths(&paths)).is_ok(),
+                ControlMsg::ClipboardImage { jpeg } => clipboard::write_image_jpeg(&jpeg).is_ok(),
+                ControlMsg::PasteImage { jpeg } => crate::drop_target::paste_image(&jpeg, focus),
+                _ => unreachable!("only incoming clipboard writes are queued"),
             };
-            if written {
-                last_img_clip_in.store(clipboard::bytes_hash(&jpeg), Ordering::Release);
-                remote_clip_seq_in_image.store(clipboard::sequence(), Ordering::Release);
-                remote_clip_ms_in_image.store(now_us() / 1000, Ordering::Release);
-            } else {
-                warn!("capture-agent: clipboard image write failed");
-            }
+            if !written { warn!("capture-agent: clipboard write failed"); }
+            let _ = done.send(written);
         }
     });
     let ann_inj = ann_overlay.clone();
@@ -553,7 +535,8 @@ pub async fn run_capture_agent(
     let inj_thread = std::thread::spawn(move || {
         attach_input_desktop();
         let mut click_count: u64 = 0;
-        let mut key_count: u64 = 0;
+        let mut pending_write: Option<std::sync::mpsc::Receiver<bool>> = None;
+        let mut held_ctrl = [false; 2];
         let mut gamepad_host = VirtualGamepadHost::new();
         let mut buffered: Option<ControlMsg> = None;
         loop {
@@ -670,16 +653,16 @@ pub async fn run_capture_agent(
                     }
                     _ => {}
                 },
-                ControlMsg::ClipboardText { text } => {
-                    let h = clipboard::text_hash(&text);
-                    last_clip_in.store(h, Ordering::Relaxed);
-                    match clipboard::write_text(&text) {
-                        Ok(()) => {
-                            remote_clip_seq_in.store(clipboard::sequence(), Ordering::Release);
-                            remote_clip_ms_in.store(now_us() / 1000, Ordering::Release);
-                            info!("capture-agent: wrote remote clipboard ({} bytes)", text.len())
-                        }
-                        Err(e) => warn!("capture-agent: clipboard write failed: {e}"),
+                item @ (ControlMsg::ClipboardText { .. } | ControlMsg::ClipboardImage { .. }
+                    | ControlMsg::ClipboardFiles { .. } | ControlMsg::PasteImage { .. }) if !view_only => {
+                    let focus = if matches!(&item, ControlMsg::PasteImage { .. }) {
+                        crate::drop_target::foreground()
+                    } else { 0 };
+                    let (done, finished) = std::sync::mpsc::channel();
+                    if write_tx.try_send((item, focus, done)).is_ok() {
+                        pending_write = Some(finished);
+                    } else {
+                        warn!("capture-agent: clipboard write queue full");
                     }
                 }
                 ControlMsg::PrepareDrop { id, point } if !view_only => {
@@ -689,35 +672,6 @@ pub async fn run_capture_agent(
                 ControlMsg::FinishDrop { id, path } if !view_only => {
                     if let Some((expected, target)) = prepared_drop.take() {
                         if id == expected { let _ = drop_tx.try_send((target, path)); }
-                    }
-                }
-                ControlMsg::PasteImage { jpeg } if !view_only => {
-                    if image_tx.try_send((jpeg, Some(crate::drop_target::foreground()))).is_err() {
-                        warn!("capture-agent: paste queue full");
-                    }
-                }
-                ControlMsg::ClipboardImage { jpeg } => {
-                    let _ = image_tx.try_send((jpeg, None));
-                }
-                ControlMsg::ClipboardFiles { files } => {
-                    match clipboard::stage_clipboard_files(&files) {
-                        Ok(paths) => {
-                            let h = clipboard::file_paths_hash(&paths);
-                            last_file_clip_in.store(h, Ordering::Relaxed);
-                            match clipboard::write_file_paths(&paths) {
-                                Ok(()) => {
-                                    remote_clip_seq_in
-                                        .store(clipboard::sequence(), Ordering::Release);
-                                    remote_clip_ms_in.store(now_us() / 1000, Ordering::Release);
-                                    info!(
-                                        "capture-agent: staged {} remote clipboard file(s) as CF_HDROP",
-                                        paths.len()
-                                    );
-                                }
-                                Err(e) => warn!("capture-agent: CF_HDROP write failed: {e}"),
-                            }
-                        }
-                        Err(e) => warn!("capture-agent: clipboard file staging failed: {e}"),
                     }
                 }
                 ControlMsg::FilePush { name, data } => {
@@ -805,18 +759,23 @@ pub async fn run_capture_agent(
                     }
                 }
                 ControlMsg::KeyEvent { vk, scan, down } if !view_only => {
+                    match vk {
+                        0x11 | 0xa2 => held_ctrl[0] = down,
+                        0xa3 => held_ctrl[1] = down,
+                        0x56 if down && held_ctrl.contains(&true) => {
+                            // Only a paste waits for an in-flight clipboard write.
+                            if let Some(done) = pending_write.take() {
+                                if !matches!(done.recv_timeout(Duration::from_millis(150)), Ok(true)) {
+                                    warn!("capture-agent: skipped paste of stale clipboard");
+                                    continue;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                     if !input::inject_key(vk, scan, down) {
                         attach_input_desktop();
                         let _ = input::inject_key(vk, scan, down);
-                    }
-                    if down {
-                        key_count += 1;
-                        if key_count <= 20 || key_count % 50 == 0 {
-                            info!(
-                                "capture-agent: injected key vk=0x{:x} scan=0x{:x} key#{}",
-                                vk, scan, key_count
-                            );
-                        }
                     }
                 }
                 _ => {}
@@ -828,6 +787,8 @@ pub async fn run_capture_agent(
     let params_in = pending_params.clone();
     let mon_in = pending_monitor.clone();
     let gdi_in = pending_force_gdi.clone();
+    let single_controller = Arc::new(AtomicBool::new(false));
+    let single_in = single_controller.clone();
     let codec_in = pending_codec.clone();
     let audio_en_in = audio_enabled.clone();
     let game_activity = crate::game_budget::Activity::new();
@@ -851,7 +812,13 @@ pub async fn run_capture_agent(
                 } => {
                     let abr_only = width == u32::MAX && height == u32::MAX && fps == 0;
                     if let Ok(mut p) = params_in.lock() {
-                        *p = Some((width, height, fps, kbps, quality_mode));
+                        // A rate-only update must not replace an unapplied user FPS,
+                        // resolution or quality request in this single-slot mailbox.
+                        if !abr_only || p.is_none() || p.as_ref().is_some_and(|v|
+                            v.0 == u32::MAX && v.1 == u32::MAX && v.2 == 0 && v.4 == u8::MAX)
+                        {
+                            *p = Some((width, height, fps, kbps, quality_mode));
+                        }
                     }
                     if !abr_only {
                         force_idr_in.store(true, Ordering::Release);
@@ -882,6 +849,8 @@ pub async fn run_capture_agent(
                     controller,
                     watchers,
                 } => {
+                    // Android viewers do not decode BGRA/LZ4 on the shared video stream.
+                    single_in.store(controller.is_some() && watchers.is_empty(), Ordering::Release);
                     if let Some(ref b) = *host_banner_in {
                         b.update(controller.as_deref(), &watchers);
                     }
@@ -967,92 +936,28 @@ pub async fn run_capture_agent(
         }
     });
 
-    // Session-1 clipboard watcher (text + image CF_DIB, 300ms poll, sequence + hash echo suppression).
+    // Watch changes without suppressing a user's next copy after a remote write.
     let clip_tx = out_tx.clone();
     let clip_stop = stop_flag.clone();
-    let clip_hash = last_clip_hash.clone();
-    let img_clip_hash = last_img_clip_hash.clone();
-    let file_clip_hash = last_file_clip_hash.clone();
-    let clip_rseq = remote_clip_seq.clone();
-    let clip_rms = remote_clip_ms.clone();
     let ready_clip = ready_sent.clone();
     let clip_thread = std::thread::spawn(move || {
-        attach_input_desktop();
-        let mut last_seq = clipboard::sequence();
-        if let Some(init_files) = clipboard::read_file_paths() {
-            file_clip_hash.store(clipboard::file_paths_hash(&init_files), Ordering::Relaxed);
-        } else if let Some(init_txt) = clipboard::read_text() {
-            clip_hash.store(clipboard::text_hash(&init_txt), Ordering::Relaxed);
-        } else if let Some(init_img) = clipboard::read_image_jpeg() {
-            img_clip_hash.store(clipboard::bytes_hash(&init_img), Ordering::Relaxed);
-        }
+        let mut watch = clipboard::Watch::start();
         while !clip_stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(300));
-            if !ready_clip.load(Ordering::Acquire) {
-                continue;
-            }
-            let seq = clipboard::sequence();
-            if seq == last_seq {
-                continue;
-            }
-            last_seq = seq;
-            // Suppress echo of clipboard changes written by remote peer (critical for lossy JPEG & CF_HDROP!).
-            let now_ms = now_us() / 1000;
-            if (seq != 0 && seq == clip_rseq.load(Ordering::Acquire))
-                || now_ms.saturating_sub(clip_rms.load(Ordering::Acquire)) < 1_200
-            {
-                continue;
-            }
-            if let Some(paths) = clipboard::read_file_paths() {
-                let h = clipboard::file_paths_hash(&paths);
-                if file_clip_hash.swap(h, Ordering::Relaxed) != h {
-                    if let Some(files) =
-                        clipboard::collect_clipboard_files(&paths, clipboard::MAX_CLIP_FILES_BYTES)
-                    {
-                        info!(
-                            "capture-agent: sending {} local clipboard file(s)",
-                            files.len()
-                        );
-                        if clip_tx
-                            .blocking_send(AgentMsg::Control(ControlMsg::ClipboardFiles { files }))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
+            std::thread::sleep(Duration::from_millis(60));
+            if !ready_clip.load(Ordering::Acquire) { continue; }
+            let Some((seq, change)) = watch.poll(true, false) else { continue; };
+            let msg = match change {
+                clipboard::Change::Files(paths) => {
+                    let Some(files) = clipboard::collect_clipboard_files(
+                        &paths, clipboard::MAX_CLIP_FILES_BYTES,
+                    ) else { continue; };
+                    if seq != clipboard::sequence() { continue; }
+                    ControlMsg::ClipboardFiles { files }
                 }
-                continue;
-            }
-            if let Some(text) = clipboard::read_text().filter(|_| !clipboard::has_bitmap()) {
-                if !text.is_empty() {
-                    let h = clipboard::text_hash(&text);
-                    if clip_hash.swap(h, Ordering::Relaxed) != h {
-                        info!("capture-agent: sending local clipboard ({} bytes)", text.len());
-                        if clip_tx
-                            .blocking_send(AgentMsg::Control(ControlMsg::ClipboardText { text }))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-            }
-            if let Some(jpeg) = clipboard::read_image_jpeg() {
-                let h = clipboard::bytes_hash(&jpeg);
-                if img_clip_hash.swap(h, Ordering::Relaxed) != h {
-                    info!(
-                        "capture-agent: sending local clipboard image ({} bytes)",
-                        jpeg.len()
-                    );
-                    if clip_tx
-                        .blocking_send(AgentMsg::Control(ControlMsg::ClipboardImage { jpeg }))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
+                clipboard::Change::Text(text) => ControlMsg::ClipboardText { text },
+                clipboard::Change::Image(jpeg) => ControlMsg::ClipboardImage { jpeg },
+            };
+            if clip_tx.blocking_send(AgentMsg::Control(msg)).is_err() { break; }
         }
     });
 
@@ -1186,6 +1091,7 @@ pub async fn run_capture_agent(
         let mut last_sent_at = Instant::now();
         let mut gate_waits: u64 = 0;
         let mut consecutive_cap_errs: u32 = 0;
+        let mut lossless_due = Instant::now();
 
         while !stop_bg.load(Ordering::Relaxed) {
             if last_wake_keep.elapsed() >= Duration::from_secs(30) {
@@ -1255,7 +1161,15 @@ pub async fn run_capture_agent(
             // Live codec preference switch (Auto/H.265/H.264/TileJpeg).
             // Uses `pipe.set_codec` which drops the existing DXGI OutputDuplication + HW MFT BEFORE
             // opening the new pipeline (avoiding E_ACCESSDENIED -> CPU TileJpeg fallback!).
-            if let Some(new_c) = codec_bg.lock().ok().and_then(|mut g| g.take()) {
+            let mut requested = codec_bg.lock().ok().and_then(|mut g| g.take());
+            if !single_controller.load(Ordering::Acquire) {
+                if requested == Some(VideoCodec::Lz4Bgra) { requested = None; }
+                if requested.is_none() && pipe.codec() == VideoCodec::Lz4Bgra {
+                    requested = Some(VideoCodec::TileJpeg);
+                }
+            }
+            if let Some(new_c) = requested {
+                lossless_due = Instant::now();
                 cur_codec_pref = new_c;
                 match pipe.set_codec(cur_codec_pref) {
                     Ok(()) => {
@@ -1412,6 +1326,9 @@ pub async fn run_capture_agent(
                     active_monitor: pipe.monitor_index() as u8,
                 };
                 let _ = frame_tx.try_send(AgentMsg::Control(ControlMsg::HostTelemetry(tel)));
+                let _ = frame_tx.try_send(AgentMsg::AudioDatagram(
+                    crate::link_health::encoder_report(pipe.codec(), pipe.backend())
+                ));
                 tel_frames = 0;
                 tel_bytes = 0;
                 tel_acq_us = 0;
@@ -1449,6 +1366,12 @@ pub async fn run_capture_agent(
                 vfr_win = Instant::now();
             }
 
+            // Full-frame lossless is opt-in for reading static content on a LAN.
+            // Check for live mode changes even while waiting for the byte budget.
+            if pipe.codec() == VideoCodec::Lz4Bgra && Instant::now() < lossless_due {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
             // Source-side credit pacing: never capture/encode ahead of the viewer FrameAck window.
             // While gated, WDDM/DXGI coalesces intermediate frames at 0 cost so the next capture is
             // ALWAYS the freshest right-now frame (eliminates loopback TCP backlog & slow-motion!).
@@ -1473,6 +1396,18 @@ pub async fn run_capture_agent(
                 }
                 Ok(Some(enc)) => {
                     consecutive_cap_errs = 0;
+                    if enc.codec == VideoCodec::Lz4Bgra {
+                        // Never enqueue a huge raw frame onto the shared reliable stream.
+                        if enc.data.len() > 8 * 1024 * 1024 {
+                            warn!("capture-agent: lossless frame too large, switching to TileJpeg");
+                            if let Ok(mut pending) = codec_bg.lock() {
+                                pending.get_or_insert(VideoCodec::TileJpeg);
+                            }
+                            continue;
+                        }
+                        let ms = (enc.data.len() as u64 * 8).div_ceil(target_kbps.max(1) as u64);
+                        lossless_due = t0 + Duration::from_millis(ms.clamp(84, 2000));
+                    }
                     let drained_queued = enc.acq_us == 0 && enc.enc_us == 0;
                     if (enc.width, enc.height) != last_enc_dims && enc.width > 0 && enc.height > 0 {
                         last_enc_dims = (enc.width, enc.height);
@@ -2085,8 +2020,7 @@ fn win_spawn(
 }
 
 /// Runs `uulite.exe --snapshot-wallpaper` inside the active Session-1 interactive desktop
-/// so `PrintWindow(PW_RENDERFULLCONTENT)` captures crisp full-res Wallpaper Engine frames
-/// even when `UULiteService` itself runs in Session 0!
+/// to resolve wallpaper positions. The helper reads image assets only.
 #[cfg(windows)]
 fn snapshot_wallpaper_in_user_session(wait_ms: u64) -> bool {
     use std::ffi::OsStr;

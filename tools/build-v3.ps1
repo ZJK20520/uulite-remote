@@ -111,21 +111,27 @@ foreach ($exe in @('uulite.exe', 'uu-relay-server.exe')) {
     "{0,-28} {1,12:N0} bytes  (PE32+ x64 OK)" -f $exe, (Get-Item $dst).Length
 }
 
-# Bundle WebView2Loader.dll (x64) alongside uulite.exe.
+# The GNU build imports this DLL even for --version and --snapshot-wallpaper.
+# Cargo emits all three architectures in subdirectories outside the DLL search path.
 $wv2 = Get-ChildItem (Join-Path $target 'build') -Recurse -Filter 'WebView2Loader.dll' -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -match 'x64' } |
+    Where-Object { $_.Directory.Name -eq 'x64' } |
+    Sort-Object LastWriteTimeUtc -Descending |
     Select-Object -First 1
-if (-not $wv2) {
-    $wv2 = Get-ChildItem (Join-Path $target 'build') -Recurse -Filter 'WebView2Loader.dll' -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-}
 if (-not $wv2 -and (Test-Path (Join-Path $repo 'dist\WebView2Loader.dll'))) {
     $wv2 = Get-Item (Join-Path $repo 'dist\WebView2Loader.dll')
 }
 if (-not $wv2) {
-    throw "WebView2Loader.dll not found in cargo build output or dist\"
+    throw "x64 WebView2Loader.dll not found in cargo build output or dist\"
 }
-Copy-Item $wv2.FullName (Join-Path $dist 'WebView2Loader.dll') -Force
+$loaderBytes = [IO.File]::ReadAllBytes($wv2.FullName)
+$loaderPE = [BitConverter]::ToInt32($loaderBytes, 0x3C)
+if ([BitConverter]::ToUInt32($loaderBytes, $loaderPE) -ne 0x4550 -or
+    [BitConverter]::ToUInt16($loaderBytes, $loaderPE + 4) -ne 0x8664) {
+    throw "Expected x64 WebView2Loader.dll at $($wv2.FullName)"
+}
+foreach ($dir in @($target, $dist)) {
+    Copy-Item -LiteralPath $wv2.FullName -Destination (Join-Path $dir 'WebView2Loader.dll') -Force
+}
 "{0,-28} {1,12:N0} bytes" -f 'WebView2Loader.dll', (Get-Item (Join-Path $dist 'WebView2Loader.dll')).Length
 
 # Bundle MicrosoftEdgeWebview2Setup.exe (for silent WebView2 Runtime install on clean machines).

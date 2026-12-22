@@ -23,3 +23,9 @@ This project makes use of the following third-party open-source software and run
 - `windows` / `windows-sys` / `windows-service` — Win32, DXGI, D3D11, Media Foundation & WASAPI bindings
 - `jpeg-encoder` / `zune-jpeg` / `lz4_flex` — Multi-core dirty-tile codecs
 - `sha2` / `subtle` / `rand` / `clap` / `serde` — Cryptography, CLI & serialization
+
+## Virtual Display Driver (MttVDD) 26.12.3
+
+The Windows installer includes the [upstream x64 driver-only package](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3) for optional headless host support. The driver archive is stored at `installer/vdd/MttVDD-26.12.3-x64.zip` and verified during packaging. The driver is staged only when the host administrator selects this option. Windows retains the staged driver in its driver store after the temporary display is removed.
+
+Copyright (c) 2024 Virtual Display. MIT license, reproduced in `installer/vdd/LICENSE.txt` and installed as `licenses/MttVDD-LICENSE.txt`.

@@ -412,6 +412,12 @@
     box-shadow: 0 1px 2px rgba(50, 114, 250, 0.12);
   }
 
+  #codecMismatch[hidden], #codecRetry[hidden] { display:none }
+  #codecMismatch { margin:4px 0 10px; color:#925009 }
+  #codecRetry { display:block; margin:6px 0 0 }
+  #resetGain { color:#2664ec; border:0; padding:2px 0 2px 8px; background:transparent; cursor:pointer; font-size:11px }
+  #resetGain:hover { text-decoration:underline }
+  .gain-note { margin:-2px 0 12px; color:#64748b; font-size:11px; line-height:1.55 }
   .slider-row {
     display: flex; align-items: center; gap: 10px;
     margin: 5px 0 10px; font-size: 12px; color: #4B5563;
@@ -706,13 +712,20 @@
             <button class="pill" data-q="1">流畅</button>
             <button class="pill" data-q="2">均衡</button>
             <button class="pill" data-q="3">超清</button>
-            <button class="pill" data-q="4">原画 4:4:4</button>
+            <button class="pill" data-q="4" title="切换到 TileJpeg，优先保留细小文字和彩色边缘">文字 4:4:4</button>
           </div>
           <div class="pills" id="codecPills">
-            <button class="pill" data-codec="auto">智能硬编</button>
+            <button class="pill" data-codec="auto">自动</button>
             <button class="pill" data-codec="hevc">H.265</button>
             <button class="pill" data-codec="h264">H.264</button>
             <button class="pill" data-codec="tile">TileJpeg</button>
+            <button class="pill" id="h264Compat" type="button">H.264 兼容 · 30 帧</button>
+            <button class="pill" id="lossless" type="button">LZ4 无损</button>
+          </div>
+          <div class="gain-note" id="codecHelp"></div>
+          <div id="codecMismatch" class="gain-note" hidden>
+            <span id="codecReason"></span>
+            <button id="codecRetry" class="pill" type="button" hidden>以 30 FPS 重试 H.264</button>
           </div>
 
           <div class="slider-row">
@@ -750,6 +763,18 @@
             <button class="cc-btn" id="optWatch">观看模式</button>
           </div>
 
+          <div class="cc-hd"><span>远控鼠标灵敏度</span><button id="resetGain">恢复 100%</button></div>
+          <label class="slider-row">
+            <span class="lbl">桌面指针</span>
+            <input type="range" id="desktop_gain" min="25" max="300" step="5" value="100">
+            <span class="val" id="desktop_gain_val">100%</span>
+          </label>
+          <label class="slider-row">
+            <span class="lbl">游戏视角</span>
+            <input type="range" id="game_gain" min="10" max="300" step="5" value="100">
+            <span class="val" id="game_gain_val">100%</span>
+          </label>
+          <div class="gain-note">仅在本机控制此设备时生效。游戏视角适用于自动或手动锁定的相对鼠标。</div>
           <div class="cc-hd"><span>防黑屏保护与游戏外设</span><small id="ccPadMeta">原生零打扰</small></div>
           <div class="cc-row">
             <div><span>防黑屏兼容采集</span><small>禁用显示器/独占游戏黑屏时强制 GDI 兜底</small></div>
@@ -760,7 +785,7 @@
             <div class="cc-switch" id="swFpsMouse"></div>
           </div>
           <div class="cc-row">
-            <div><span>系统组合键透传</span><small>聚焦时将 Win / Alt+Tab 发往远端</small></div>
+            <div><span>系统组合键透传</span><small>聚焦时将 Win、Alt+Tab、Ctrl+Alt+A 发往远端</small></div>
             <div class="cc-switch" id="swGrabKeys"></div>
           </div>
           <div class="cc-row">
@@ -862,7 +887,8 @@ let st = {
   privacy: false, opacity: 100, target_fps: 60, target_kbps: 25000, quality_mode: 0, sharpness: 2,
   codec: "TileJpeg", codec_pref: "auto",
   audio_on: true, audio_vol: 85,
-  compat_gdi: false, fps_mouse: false, grab_keys: false, gamepad_on: false,
+  desktop_gain: 100, game_gain: 100,
+  compat_gdi: false, fps_mouse: false, grab_keys: true, gamepad_on: false,
 };
 let monDisplays = [];
 let activeMonIdx = 0;
@@ -984,9 +1010,46 @@ function syncUi() {
   document.getElementById("ccAudioMeta").textContent = audOn ? `立体声 ${st.audio_vol}%` : "已静音";
   document.getElementById("ccPadMeta").textContent = st.gamepad_on ? "手柄已接入" : "原生零打扰";
 
+  const pref = st.codec_pref || "auto";
+  const actual = String(st.codec || "").split("/")[0];
+  const expected = {h264:"H.264",hevc:"HEVC",tile:"TileJpeg",lz4:"LZ4"}[pref];
+  const mismatch = !!expected && expected !== actual && Number(st.w) > 0;
   document.querySelectorAll("#codecPills .pill").forEach(b => {
-    b.classList.toggle("on", b.dataset.codec === (st.codec_pref || "auto"));
+    if (b.dataset.codec) b.classList.toggle("on", b.dataset.codec === pref && !mismatch);
   });
+  const en = HUD_LANG === "en";
+  const lossless = document.getElementById("lossless");
+  lossless.disabled = !st.lossless_available || !!st.view_only;
+  lossless.classList.toggle("on", actual === "LZ4");
+  lossless.textContent = en ? "LZ4 lossless" : "LZ4 无损";
+  lossless.title = en ? "Single controller on LAN with an updated host. Up to 12 FPS." : "需新版被控端和局域网单人控制，最高约 12 帧";
+  const compat = document.getElementById("h264Compat");
+  compat.disabled = !!st.view_only;
+  compat.textContent = en ? "H.264 compatibility · 30 FPS" : "H.264 兼容 · 30 帧";
+  compat.title = en ? "May use software encoding if hardware fails." : "硬编失败时尝试软编，可能增加 CPU 占用";
+  document.getElementById("codecHelp").textContent = actual === "LZ4"
+    ? (en ? "Lossless desktop · high bandwidth, up to 12 FPS. Avoid for games." : "无损桌面 · 高带宽，最高约 12 帧，不建议用于游戏。")
+    : actual === "TileJpeg" && Number(st.quality_mode) === 4
+      ? (en ? "4:4:4 text · JPEG compression. Match screen resolutions for sharper text." : "文字优先 · 4:4:4 仍有压缩。两端分辨率一致时小字更清楚。")
+      : (en ? "Text 4:4:4 switches to TileJpeg. LZ4 needs an updated host and a single LAN controller." : "文字 4:4:4 会切换到 TileJpeg。无损需新版被控端和局域网单人控制。");
+  document.getElementById("codecMismatch").hidden = !mismatch;
+  const retry = document.getElementById("codecRetry");
+  const eligible = mismatch && pref === "h264" && actual === "TileJpeg" && !st.view_only;
+  retry.hidden = !eligible || Number(st.target_fps) <= 30;
+  retry.textContent = en ? "Retry H.264 at 30 FPS" : "以 30 FPS 重试 H.264";
+  if (mismatch) {
+    const reason = en ? "Requested " + expected + ", receiving " + actual + "."
+      : "已请求 " + expected + "，实际收到 " + actual + "。";
+    document.getElementById("codecReason").textContent = reason + (!eligible ? "" :
+      (en ? " At 30 FPS, software encoding can increase CPU use." : "30 帧下可尝试软件编码，可能增加 CPU 占用。"));
+  }
+  for (const key of ["desktop_gain", "game_gain"]) {
+    const slider = document.getElementById(key);
+    if (!slider.matches(":active")) {
+      slider.value = String(st[key]);
+      document.getElementById(key + "_val").textContent = slider.value + "%";
+    }
+  }
   const rVol = document.getElementById("rngVol");
   if (document.activeElement !== rVol) {
     const v = Math.max(0, Math.min(100, Number(st.audio_vol ?? 85)));
@@ -1002,7 +1065,8 @@ function syncUi() {
     b.classList.toggle("on", Number(b.dataset.fps) === Number(st.target_fps));
   });
   document.querySelectorAll("#qualPills .pill").forEach(b => {
-    b.classList.toggle("on", Number(b.dataset.q) === Number(st.quality_mode));
+    b.classList.toggle("on", Number(b.dataset.q) === Number(st.quality_mode)
+      && actual !== "LZ4" && (Number(b.dataset.q) !== 4 || actual === "TileJpeg"));
   });
   const sharpLv = Number(st.sharpness ?? 2);
   document.querySelectorAll("#sharpPills .pill").forEach(b => {
@@ -1248,6 +1312,21 @@ document.getElementById("filesBackdrop").addEventListener("mousedown", e => {
 document.querySelectorAll("#resPills .pill").forEach(b => {
   b.onclick = () => sendIpc("set_res", b.dataset.res);
 });
+document.getElementById("lossless").onclick = () => {
+  if (st.lossless_available && !st.view_only) sendIpc("set_codec", "lz4");
+};
+document.getElementById("h264Compat").onclick = () => {
+  if (st.view_only) return;
+  sendIpc("set_fps", "30");
+  sendIpc("set_codec", "h264");
+};
+document.getElementById("codecRetry").onclick = () => {
+  if (!st.view_only && st.codec_pref === "h264" && String(st.codec).startsWith("TileJpeg")
+      && Number(st.target_fps) > 30) {
+    sendIpc("set_fps", "30");
+    sendIpc("set_codec", "h264");
+  }
+};
 document.querySelectorAll("#fpsPills .pill").forEach(b => {
   b.onclick = () => sendIpc("set_fps", b.dataset.fps);
 });
@@ -1290,13 +1369,28 @@ document.querySelectorAll("[data-combo]").forEach(btn => {
     sendIpc("combo", btn.dataset.combo);
   };
 });
+for (const key of ["desktop_gain", "game_gain"]) {
+  const slider = document.getElementById(key);
+  slider.addEventListener("input", () => {
+    document.getElementById(key + "_val").textContent = slider.value + "%";
+  });
+  slider.addEventListener("change", () => {
+    st[key] = Number(slider.value);
+    sendIpc(key, slider.value);
+  });
+}
+document.getElementById("resetGain").onclick = () => {
+  st.desktop_gain = st.game_gain = 100;
+  syncUi();
+  sendIpc("reset_gain");
+};
 const rngVol = document.getElementById("rngVol");
 rngVol.addEventListener("input", () => {
   document.getElementById("valVol").textContent = `${rngVol.value}%`;
   sendIpc("set_volume", rngVol.value);
 });
 document.querySelectorAll("#codecPills .pill").forEach(b => {
-  b.onclick = () => sendIpc("set_codec", b.dataset.codec);
+  if (b.dataset.codec) b.onclick = () => sendIpc("set_codec", b.dataset.codec);
 });
 document.getElementById("swCompatGdi").onclick = () => sendIpc("toggle_compat_gdi");
 document.getElementById("swFpsMouse").onclick = () => {
@@ -1369,6 +1463,11 @@ if (HUD_LANG === "en") {
     "远程声音": "Remote Audio",
     "被控端防窥隐私屏": "Host Privacy Screen",
     "仅观看模式（防误触）": "Watch Mode (View Only)",
+    "远控鼠标灵敏度": "Remote mouse sensitivity",
+    "恢复 100%": "Reset to 100%",
+    "桌面指针": "Desktop",
+    "游戏视角": "Game",
+    "仅在本机控制此设备时生效。游戏视角适用于自动或手动锁定的相对鼠标。": "Only for this PC controlling this device. Game applies to automatic and manual relative mouse lock.",
     "FPS 相对鼠标锁定": "FPS Relative Mouse Lock",
     "防黑屏兼容模式 (GDI)": "Anti-Black-Screen (GDI)",
     "右下角性能浮窗": "Telemetry HUD",
@@ -1383,7 +1482,7 @@ if (HUD_LANG === "en") {
     "流畅": "Smooth",
     "高清": "HD",
     "超清": "Ultra",
-    "真彩 4:4:4": "TrueColor 4:4:4",
+    "文字 4:4:4": "Text 4:4:4",
     "原生分辨率": "Native",
     "超分锐化（1K↔2K 清晰增强）": "Super-Res Sharpening (CAS)",
     "关闭": "Off",

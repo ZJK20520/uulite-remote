@@ -33,6 +33,9 @@ wry = "0.47"
 windows-service = "0.7"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Devices_Enumeration_Pnp",
+    "Win32_Devices_Properties",
+    "Win32_Devices_Display",
     "Win32_Security",
     "Win32_System_Environment",
     "Win32_System_LibraryLoader",

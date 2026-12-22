@@ -50,6 +50,7 @@ pub struct DesktopStreamPipeline {
     last_fallback_bgra: Vec<u8>,
     fallback_sent: u64,
     fallback_force_idr: bool,
+    waiting_for_refresh: Option<Instant>,
     prefer_codec: VideoCodec,
     monitor_index: u32,
     force_gdi: bool,
@@ -96,6 +97,7 @@ impl DesktopStreamPipeline {
                                 last_fallback_bgra: Vec::new(),
                                 fallback_sent: 0,
                                 fallback_force_idr: false,
+                                waiting_for_refresh: None,
                                 prefer_codec,
                                 monitor_index,
                                 force_gdi,
@@ -183,6 +185,7 @@ impl DesktopStreamPipeline {
             last_fallback_bgra: Vec::new(),
             fallback_sent: 0,
             fallback_force_idr: true,
+            waiting_for_refresh: None,
             prefer_codec,
             monitor_index,
             force_gdi,
@@ -546,10 +549,36 @@ impl DesktopStreamPipeline {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("fallback encoder missing"))?;
 
-        let Some((w, h)) = cap.capture_into(&mut self.fallback_bgra)? else {
-            return Ok(None);
+        let (w, h, ct) = match cap.capture_into(&mut self.fallback_bgra)? {
+            Some((w, h)) => (w, h, cap.last_timings()),
+            None if self.fallback_force_idr && cap.is_dxgi()
+                && matches!(enc.codec(), VideoCodec::TileJpeg | VideoCodec::Lz4Bgra) =>
+            {
+                // An idle DXGI desktop may never emit another dirty rect after
+                // the initial frame was missed. Only probe on a pending refresh,
+                // with the same active monitor. Do not switch capture backends.
+                let since = self.waiting_for_refresh.get_or_insert_with(Instant::now);
+                if since.elapsed().as_millis() < 750 { return Ok(None); }
+                *since = Instant::now();
+                let rect = cap.monitor_rect();
+                if !crate::display::list_displays().iter().any(|d| {
+                    d.index == self.monitor_index && (d.x, d.y, d.width, d.height) == rect
+                }) { return Ok(None); }
+                let mut probe = ScreenCapturer::new_with_opts(self.monitor_index, true)?;
+                if probe.monitor_rect() != rect { return Ok(None); }
+                let Some(frame) = probe.capture()? else { return Ok(None); };
+                if (frame.width, frame.height) != (rect.2, rect.3)
+                    || crate::display::is_frame_all_black(&frame.bgra, frame.width, frame.height)
+                {
+                    return Ok(None);
+                }
+                tracing::info!("gpu_pipeline: refreshing idle desktop from one GDI frame");
+                self.fallback_bgra = frame.bgra;
+                (frame.width, frame.height, probe.last_timings())
+            }
+            None => return Ok(None),
         };
-        let ct = cap.last_timings();
+        self.waiting_for_refresh = None;
         if !cap.is_dxgi() {
             if !self.fallback_force_idr
                 && self.fallback_sent >= 2

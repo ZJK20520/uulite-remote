@@ -344,6 +344,14 @@ pub fn encode_fec_datagrams(
     max_dgram_bytes: usize,
     loss_pct: u32,
 ) -> Option<Vec<Vec<u8>>> {
+    encode_fec_limited(frame, max_dgram_bytes, loss_pct, usize::MAX)
+}
+
+/// Under acute uplink pressure send the same wire format with fewer parity
+/// shards. With zero parity all data shards must arrive to emit the frame.
+pub fn encode_fec_limited(
+    frame: &VideoFrame, max_dgram_bytes: usize, loss_pct: u32, limit: usize,
+) -> Option<Vec<Vec<u8>>> {
     if loss_pct < 2 || max_dgram_bytes <= FEC_HEADER_LEN + 128 {
         return None;
     }
@@ -360,6 +368,7 @@ pub fn encode_fec_datagrams(
     if m == 0 {
         return None;
     }
+    let m = m.min(limit);
     // Every parity shard is as large as a data shard. Balance the payload
     // across all k shards so padding is at most k - 1 bytes per frame.
     let eff_shard_size = payload.len().div_ceil(k);
@@ -693,6 +702,23 @@ impl FecReassembler {
 mod tests {
     use super::*;
     use crate::VideoCodec;
+
+    #[test]
+    fn limited_shards_still_require_a_complete_frame() {
+        let mut receiver = FecReassembler::new();
+        for (seq, limit) in [(1, 2), (2, 0)] {
+            let mut frame = reordered_frame(seq, seq == 1);
+            frame.data = vec![7; 1950];
+            let shards = encode_fec_limited(&frame, 1020, 28, limit).unwrap();
+            let k = shards[0][10] as usize;
+            assert_eq!(shards.len(), k + limit);
+            for (n, part) in shards.iter().skip(limit).enumerate() {
+                let out = receiver.on_fec_datagram(part, Instant::now());
+                if n + 1 < k { assert!(out.frames.is_empty()); }
+                else { assert_eq!(out.frames[0].data, frame.data); }
+            }
+        }
+    }
 
     fn reordered_frame(seq: u64, keyframe: bool) -> VideoFrame {
         VideoFrame {

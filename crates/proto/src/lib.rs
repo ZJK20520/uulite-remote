@@ -308,6 +308,12 @@ pub enum ControlMsg {
     /// Local service -> interactive agent only. Never forwarded from a network frame.
     PrepareDrop { id: u64, point: [f32; 2] },
     FinishDrop { id: u64, path: String },
+    /// Optional pre-Hello echo test for a warm direct route. Appended for bincode compatibility.
+    PathProbe,
+    /// Optional prefix on the Hello stream. Only acted on after normal authorization.
+    VirtualDisplayRequest,
+    /// Local capture agent startup, after verifying its one-time token.
+    PrepareCapture { virtual_display: bool },
 }
 
 /// Cursor shape IDs synced from Host to Viewer.

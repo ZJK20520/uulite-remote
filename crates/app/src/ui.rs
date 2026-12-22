@@ -131,6 +131,8 @@ struct IpcMsg {
     #[serde(default)]
     view_only: bool,
     #[serde(default)]
+    virtual_display: bool,
+    #[serde(default)]
     pro_stats: bool,
     #[serde(default)]
     enabled: bool,
@@ -1365,6 +1367,7 @@ pub fn run(start_minimized: bool) -> Result<()> {
                         }
                         cmd.env("UULITE_QUIC_PORT", quic_port.to_string());
                         cmd.env("UULITE_PEER_ID", &peer_key);
+                        cmd.env("UULITE_VIRTUAL_DISPLAY", if msg.virtual_display { "1" } else { "0" });
                         if !msg.title.trim().is_empty() {
                             cmd.env("UULITE_PEER_NAME", msg.title.trim());
                         }

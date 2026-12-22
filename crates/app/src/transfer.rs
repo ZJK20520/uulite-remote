@@ -73,14 +73,23 @@ async fn header<W: AsyncWrite + Unpin, T: Serialize>(tx: &mut W, value: &T) -> R
     Ok(())
 }
 
-async fn read_header<R: AsyncRead + Unpin, T: serde::de::DeserializeOwned>(rx: &mut R) -> Result<T> {
+async fn read_header_with_prefix<R: AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
+    rx: &mut R,
+    prefix: [u8; 2],
+) -> Result<T> {
     tokio::time::timeout(IDLE, async {
-        let len = rx.read_u16().await? as usize;
+        let len = u16::from_be_bytes(prefix) as usize;
         ensure!((1..=8192).contains(&len), "无效的文件信息");
         let mut data = vec![0; len];
         rx.read_exact(&mut data).await?;
         Ok(serde_json::from_slice(&data)?)
     }).await?
+}
+
+async fn read_header<R: AsyncRead + Unpin, T: serde::de::DeserializeOwned>(rx: &mut R) -> Result<T> {
+    let mut prefix = [0u8; 2];
+    tokio::time::timeout(IDLE, rx.read_exact(&mut prefix)).await??;
+    read_header_with_prefix(rx, prefix).await
 }
 
 // Never open an old partial for writing. A resumed transfer copies the verified
@@ -349,12 +358,12 @@ pub async fn client(
     Ok(saved)
 }
 
-pub async fn serve(
-    mut tx: quinn::SendStream, mut rx: quinn::RecvStream, root: &Path,
+pub async fn serve_with_prefix(
+    mut tx: quinn::SendStream, mut rx: quinn::RecvStream, prefix: [u8; 2], root: &Path,
     controller: &AtomicBool, conn: &quinn::Connection, prepare: impl FnOnce([f32; 2]),
 ) -> Result<Option<(PathBuf, bool)>> {
     tx.set_priority(-10)?;
-    let saved = match read_header(&mut rx).await? {
+    let saved = match read_header_with_prefix(&mut rx, prefix).await? {
         req @ (Request::Upload | Request::Drop(_)) => {
             ensure!(controller.load(Ordering::Acquire), "观看模式不可上传");
             let drop_at = if let Request::Drop(point) = req {
@@ -373,6 +382,16 @@ pub async fn serve(
     };
     tx.finish()?;
     Ok(saved)
+}
+
+#[cfg(test)]
+pub async fn serve(
+    tx: quinn::SendStream, mut rx: quinn::RecvStream, root: &Path,
+    controller: &AtomicBool, conn: &quinn::Connection, prepare: impl FnOnce([f32; 2]),
+) -> Result<Option<(PathBuf, bool)>> {
+    let mut prefix = [0u8; 2];
+    tokio::time::timeout(IDLE, rx.read_exact(&mut prefix)).await??;
+    serve_with_prefix(tx, rx, prefix, root, controller, conn, prepare).await
 }
 
 #[cfg(test)]

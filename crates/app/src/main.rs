@@ -7,6 +7,10 @@ mod host;
 mod game_budget;
 mod incoming_diagnostics;
 mod lan;
+mod link_health;
+mod log_bundle;
+mod remote_mouse;
+mod virtual_screen;
 mod service;
 mod transfer;
 mod drop_target;
@@ -138,7 +142,7 @@ struct Cli {
     #[arg(long)]
     minimized: bool,
 
-    /// Internal Session-1 one-shot live wallpaper snapshot helper
+    /// Internal Session-1 wallpaper asset preview helper
     #[arg(long)]
     snapshot_wallpaper: bool,
 }

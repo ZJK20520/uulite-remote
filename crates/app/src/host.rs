@@ -218,13 +218,11 @@ struct SharedPipeline {
     game_activity: Arc<crate::game_budget::Activity>,
     local_stop: Arc<AtomicBool>,
     local_cap_thread: Option<std::thread::JoinHandle<()>>,
-    local_clip_hash: Arc<AtomicU64>,
-    local_clip_seq: Arc<AtomicU32>,
-    local_clip_ms: Arc<AtomicU64>,
     live_fps: Arc<AtomicU32>,
     user_cap_kbps: Arc<AtomicU32>,
     init_kbps: u32,
     cancel_tx: watch::Sender<bool>,
+    _virtual_display: Option<crate::virtual_screen::Lease>,
     _rival_guard: Option<RivalAgentGuard>,
     _timer_guard: SessionTimerGuard,
 }
@@ -751,6 +749,7 @@ impl RivalAgentGuard {
 }
 
 struct AgentSession {
+    virtual_display: Option<crate::virtual_screen::Lease>,
     rd: tokio::net::tcp::OwnedReadHalf,
     wr: tokio::net::tcp::OwnedWriteHalf,
     pid: u32,
@@ -939,9 +938,6 @@ struct PipelineHandle {
     local_force_idr: Arc<AtomicBool>,
     local_monitor: Arc<AtomicU32>,
     game_activity: Arc<crate::game_budget::Activity>,
-    local_clip_hash: Arc<AtomicU64>,
-    local_clip_seq: Arc<AtomicU32>,
-    local_clip_ms: Arc<AtomicU64>,
     live_fps: Arc<AtomicU32>,
     user_cap_kbps: Arc<AtomicU32>,
     init_kbps: u32,
@@ -973,11 +969,18 @@ async fn start_or_reuse_shared_pipeline(
     prefer_codec: VideoCodec,
     client_name: &str,
     view_only: bool,
+    virtual_display: bool,
 ) -> std::result::Result<PipelineHandle, String> {
     let _init_guard = hub.pipeline_init_lock.lock().await;
+    if virtual_display && !cfg.service_mode {
+        return Err("VDD|请先在被控电脑安装并启动 UU Lite Windows 服务。".into());
+    }
     {
         let st = hub.state.lock().await;
         if let Some(ref p) = st.pipeline {
+            if virtual_display && p._virtual_display.is_none() {
+                return Err("VDD|已有会话正在使用屏幕。请取消勾选，或结束已有会话后重试。".into());
+            }
             return Ok(PipelineHandle {
                 width: p.width,
                 height: p.height,
@@ -988,9 +991,6 @@ async fn start_or_reuse_shared_pipeline(
                 local_force_idr: p.local_force_idr.clone(),
                 local_monitor: p.local_monitor.clone(),
                 game_activity: p.game_activity.clone(),
-                local_clip_hash: p.local_clip_hash.clone(),
-                local_clip_seq: p.local_clip_seq.clone(),
-                local_clip_ms: p.local_clip_ms.clone(),
                 live_fps: p.live_fps.clone(),
                 user_cap_kbps: p.user_cap_kbps.clone(),
                 init_kbps: p.init_kbps,
@@ -1013,9 +1013,6 @@ async fn start_or_reuse_shared_pipeline(
     let local_monitor = Arc::new(AtomicU32::new(u32::MAX));
     let game_activity = crate::game_budget::Activity::new();
     let local_stop = Arc::new(AtomicBool::new(false));
-    let local_clip_hash = Arc::new(AtomicU64::new(0));
-    let local_clip_seq = Arc::new(AtomicU32::new(0));
-    let local_clip_ms = Arc::new(AtomicU64::new(0));
 
     if cfg.service_mode {
         let banner_name = if view_only {
@@ -1026,7 +1023,7 @@ async fn start_or_reuse_shared_pipeline(
         // Always spawn capture-agent with `view_only = false` so a watcher can upgrade live via
         // SetControlMode or a second PC can join as controller with 0ms restart; host.rs enforces
         // strict per-session input gating via `SubscriberEntry.is_controller`.
-        let Some(ag) = try_start_session1_agent(
+        let ag = try_start_session1_agent(
             want_width,
             want_height,
             want_fps,
@@ -1035,12 +1032,9 @@ async fn start_or_reuse_shared_pipeline(
             prefer_codec,
             false,
             &banner_name,
+            virtual_display,
         )
-        .await
-        else {
-            warn!("service mode: session-1 capture-agent unavailable");
-            return Err("session-1 capture-agent unavailable".into());
-        };
+        .await.map_err(|e| if virtual_display { format!("VDD|{e}") } else { e.to_string() })?;
         LAST_SESSION_W.store(ag.width, Ordering::Relaxed);
         LAST_SESSION_H.store(ag.height, Ordering::Relaxed);
 
@@ -1136,9 +1130,6 @@ async fn start_or_reuse_shared_pipeline(
             local_force_idr: local_force_idr.clone(),
             local_monitor: local_monitor.clone(),
             game_activity: game_activity.clone(),
-            local_clip_hash: local_clip_hash.clone(),
-            local_clip_seq: local_clip_seq.clone(),
-            local_clip_ms: local_clip_ms.clone(),
             live_fps: live_fps.clone(),
             user_cap_kbps: user_cap_kbps.clone(),
             init_kbps,
@@ -1154,15 +1145,13 @@ async fn start_or_reuse_shared_pipeline(
             codec: ag.codec,
             backend: ag.backend,
             agent_pid: ag.pid,
+            _virtual_display: ag.virtual_display,
             agent_cmd_tx: Some(ac_tx),
             local_force_idr,
             local_monitor,
             game_activity,
             local_stop,
             local_cap_thread: None,
-            local_clip_hash,
-            local_clip_seq,
-            local_clip_ms,
             live_fps,
             user_cap_kbps,
             init_kbps,
@@ -1430,9 +1419,6 @@ async fn start_or_reuse_shared_pipeline(
         local_force_idr: local_force_idr.clone(),
         local_monitor: local_monitor.clone(),
         game_activity: game_activity.clone(),
-        local_clip_hash: local_clip_hash.clone(),
-        local_clip_seq: local_clip_seq.clone(),
-        local_clip_ms: local_clip_ms.clone(),
         live_fps: live_fps.clone(),
         user_cap_kbps: user_cap_kbps.clone(),
         init_kbps,
@@ -1447,15 +1433,13 @@ async fn start_or_reuse_shared_pipeline(
         codec,
         backend,
         agent_pid: 0,
+        _virtual_display: None,
         agent_cmd_tx: None,
         local_force_idr,
         local_monitor,
         game_activity,
         local_stop,
         local_cap_thread: Some(cap_thread),
-        local_clip_hash: local_clip_hash.clone(),
-        local_clip_seq: local_clip_seq.clone(),
-        local_clip_ms: local_clip_ms.clone(),
         live_fps,
         user_cap_kbps,
         init_kbps,
@@ -1472,41 +1456,25 @@ async fn start_or_reuse_shared_pipeline(
     let mut clip_cancel = pipe_cancel_tx.subscribe();
     let hub_clip = hub.clone();
     tokio::spawn(async move {
-        let mut last_seq = clipboard::sequence();
-        if let Ok(Some(init_txt)) = tokio::task::spawn_blocking(clipboard::read_text).await {
-            local_clip_hash.store(clipboard::text_hash(&init_txt), Ordering::Relaxed);
-        }
-        let mut iv = tokio::time::interval(Duration::from_millis(300));
+        let mut watch = clipboard::Watch::start();
+        let mut iv = tokio::time::interval(Duration::from_millis(60));
         loop {
             tokio::select! {
                 _ = clip_cancel.changed() => {
                     if *clip_cancel.borrow() { break; }
                 }
                 _ = iv.tick() => {
-                    let seq = clipboard::sequence();
-                    if seq != last_seq {
-                        last_seq = seq;
-                        let now_ms = now_us() / 1000;
-                        if (seq != 0 && seq == local_clip_seq.load(Ordering::Acquire))
-                            || now_ms.saturating_sub(local_clip_ms.load(Ordering::Acquire)) < 1_000
-                        {
-                            continue;
-                        }
-                        if let Ok(Some(text)) = tokio::task::spawn_blocking(clipboard::read_text).await {
-                            if !text.is_empty() {
-                                let h = clipboard::text_hash(&text);
-                                if local_clip_hash.swap(h, Ordering::Relaxed) != h {
-                                    let st = hub_clip.state.lock().await;
-                                    for sub in &st.subscribers {
-                                        if sub.ready.load(Ordering::Acquire)
-                                            && sub.is_controller.load(Ordering::Acquire)
-                                        {
-                                            let _ = sub.ctrl_tx.send(ControlMsg::ClipboardText {
-                                                text: text.clone(),
-                                            });
-                                        }
-                                    }
-                                }
+                    if !watch.changed() { continue; }
+                    let Ok((next, change)) = tokio::task::spawn_blocking(move || {
+                        let change = watch.poll(true, true);
+                        (watch, change)
+                    }).await else { break; };
+                    watch = next;
+                    if let Some((_, clipboard::Change::Text(text))) = change {
+                        let st = hub_clip.state.lock().await;
+                        for sub in &st.subscribers {
+                            if sub.ready.load(Ordering::Acquire) && sub.is_controller.load(Ordering::Acquire) {
+                                let _ = sub.ctrl_tx.send(ControlMsg::ClipboardText { text: text.clone() });
                             }
                         }
                     }
@@ -1628,8 +1596,21 @@ async fn handle_connection(
     mut host_shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let (mut send, mut recv) = conn.accept_bi().await?;
-    let hello: ControlMsg = read_frame(&mut recv).await?;
+    let mut hello: ControlMsg = read_frame(&mut recv).await?;
+    if matches!(hello, ControlMsg::PathProbe) {
+        // Probe data never enters the capture/control pipeline. Require the
+        // standard Hello and all regular authentication on a new stream.
+        (send, recv) = crate::link_health::echo_probe(&conn).await?;
+        hello = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut recv)).await??;
+    }
 
+    let virtual_display = matches!(hello, ControlMsg::VirtualDisplayRequest);
+    if virtual_display {
+        hello = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut recv)).await??;
+        if !matches!(hello, ControlMsg::Hello { .. }) {
+            anyhow::bail!("virtual display request requires Hello");
+        }
+    }
     let (
         client_id,
         client_name,
@@ -1679,8 +1660,8 @@ async fn handle_connection(
             let jpeg = if ok {
                 tokio::task::spawn_blocking(move || {
                     if service_mode && uu_media::wallpaper::is_wallpaper_engine_running() {
-                        // Only the interactive session can see the renderer. Do not let a
-                        // static texture from another monitor short-circuit live capture.
+                        // The interactive session supplies monitor positions. Only decoded
+                        // wallpaper files contribute pixels to the v4 preview.
                         let path = uu_media::wallpaper::default_wallpaper_cache_path();
                         let recent = || uu_media::wallpaper::read_cached_wallpaper_jpeg(
                             &path, Duration::from_secs(5),
@@ -1975,6 +1956,7 @@ async fn handle_connection(
         prefer_codec,
         &client_name,
         view_only,
+        virtual_display,
     )
     .await
     {
@@ -2083,6 +2065,7 @@ async fn handle_connection(
     let peer_fec_capable = Arc::new(AtomicBool::new(false));
     let vid_fec_capable = peer_fec_capable.clone();
     let vid_recent_loss = sub_recent_loss.clone();
+    let vid_local_idr = pipe.local_force_idr.clone();
     let mut vid_send_cancel = cancel_tx.subscribe();
 
     // Per-subscriber video pacing, credit window, adaptive RS-FEC datagrams, and delivery-rate ABR task.
@@ -2140,6 +2123,7 @@ async fn handle_connection(
         let mut watcher_clean_ticks: u32 = 0;
         let mut watcher_pressure_ticks = 0u8;
         let mut loss_pct_ema: f32 = 0.0;
+        let mut outage = uu_net::video_rate::Outage::default();
         let mut burst_guard = uu_net::video_rate::BurstGuard::default();
         let mut weak_link = uu_net::video_rate::WeakLink::default();
         let mut fec_loss_pct: u32 = 0;
@@ -2164,7 +2148,93 @@ async fn handle_connection(
         let mut last_reliable_seq: u64 = 0;
         let mut in_flight_wait_ms: u64 = 0;
         let mut in_flight = InFlightSeqWindow::default();
+        let mut resync_since: Option<Instant> = None;
+        let mut silence = crate::link_health::RxSilence::new(
+            conn_vid.stats().udp_rx.datagrams, Instant::now(),
+        );
         loop {
+            // Capture can itself be waiting for credit. Waiting for another
+            // packet before arming the timeout adds a second, hidden stall.
+            let window = vid_win.load(Ordering::Relaxed).max(1);
+            in_flight.on_ack(*ack_rx.borrow_and_update());
+            if in_flight.count() >= window {
+                let since = Instant::now();
+                let rtt = conn_vid.rtt().as_millis() as u64;
+                let (early, normal) = uu_net::video_rate::credit_deadlines(rtt);
+                let mut deadline = if vid_fec_capable.load(Ordering::Acquire) { early } else { normal };
+                while in_flight.count() >= window {
+                    tokio::select! {
+                        _ = vid_send_cancel.changed() => return,
+                        res = ack_rx.changed() => {
+                            if res.is_err() { return; }
+                            in_flight.on_ack(*ack_rx.borrow_and_update());
+                        }
+                        _ = tokio::time::sleep_until((since + Duration::from_millis(deadline)).into()) => {
+                            in_flight.on_ack(*ack_rx.borrow_and_update());
+                            if in_flight.count() < window { break; }
+                            let stats = conn_vid.stats();
+                            let severe = uu_net::video_rate::severe_burst(
+                                stats.udp_tx.datagrams.saturating_sub(prev_tx_dgrams),
+                                stats.path.lost_packets.saturating_sub(prev_lost_pkts),
+                            );
+                            if !severe && deadline < normal {
+                                deadline = normal;
+                                continue;
+                            }
+                            let silent = silence.observe(stats.udp_rx.datagrams, Instant::now());
+                            // The far end has stopped responding even to transport probes.
+                            // Avoid generating a chain of full IDRs into a frozen queue.
+                            // Recheck at 100ms, wake immediately on ACK, keep a bounded
+                            // fallback and never hold shared capture for a second viewer.
+                            if silent >= Duration::from_secs(2) && deadline < 1500
+                                && vid_hub.state.lock().await.subscribers.len() == 1
+                            {
+                                deadline = (deadline + 100).min(1500);
+                                continue;
+                            }
+                            if let Some(seq) = in_flight.clear_and_last() {
+                                // Advance capture credit only, never invent a receiver ACK.
+                                vid_acked_seq.fetch_max(seq, Ordering::Release);
+                                reliable_barrier_seq = 0;
+                                resync_since = Some(Instant::now());
+                                if let Some(ref tx) = vid_abr_tx {
+                                    let (permit, driver) = {
+                                        let hub = vid_hub.state.lock().await;
+                                        (hub.effective_permit(), hub.is_abr_driver(vid_sid))
+                                    };
+                                    if driver && severe && !vid_hold_qsv_bitrate && vid_fec_capable.load(Ordering::Acquire) {
+                                        let rescue = uu_net::video_rate::rescue_rate(
+                                            live_kbps, vid_live_fps.load(Ordering::Relaxed),
+                                            stats.udp_tx.datagrams.saturating_sub(prev_tx_dgrams),
+                                            stats.path.lost_packets.saturating_sub(prev_lost_pkts),
+                                        );
+                                        if rescue < live_kbps {
+                                            live_kbps = rescue;
+                                            let _ = tx.send(ControlMsg::SetStreamParams {
+                                                width: u32::MAX, height: u32::MAX, fps: 0,
+                                                kbps: rescue, quality_mode: u8::MAX,
+                                            });
+                                        }
+                                    }
+                                    let _ = tx.send(ControlMsg::RequestKeyframe);
+                                    let _ = tx.send(ControlMsg::FrameAck { seq: permit });
+                                } else {
+                                    vid_local_idr.store(true, Ordering::Release);
+                                }
+                                warn!("host video (sid={}): ACK timeout ({}ms, rtt={}ms severe={} rx_silent_ms={}), requesting fresh IDR",
+                                    vid_sid, deadline, rtt, severe, silent.as_millis());
+                            }
+                            break;
+                        }
+                    }
+                }
+                let waited = since.elapsed().as_millis() as u64;
+                ack_max_ms = ack_max_ms.max(waited);
+                // The old check was after dequeue. Do not interpret the time
+                // until the next normal capture as extra backpressure.
+                let frame_ms = 1000 / u64::from(vid_live_fps.load(Ordering::Relaxed).clamp(15, 144));
+                in_flight_wait_ms = in_flight_wait_ms.saturating_add(waited.saturating_sub(frame_ms));
+            }
             let (pkt, queued_at) = tokio::select! {
                 _ = vid_send_cancel.changed() => {
                     if *vid_send_cancel.borrow() { break; }
@@ -2175,6 +2245,27 @@ async fn handle_connection(
                     None => break,
                 }
             };
+            if let Some(since) = resync_since {
+                if !pkt.keyframe || queued_at < since {
+                    // Dependent frames cannot be used after skipping old data.
+                    // Release each discarded credit even if the encoder defers the IDR.
+                    vid_acked_seq.fetch_max(pkt.seq, Ordering::Release);
+                    let retry = since.elapsed() >= Duration::from_millis(300);
+                    if let Some(ref tx) = vid_abr_tx {
+                        let permit = vid_hub.state.lock().await.effective_permit();
+                        let _ = tx.send(ControlMsg::FrameAck { seq: permit });
+                        if retry { let _ = tx.send(ControlMsg::RequestKeyframe); }
+                    } else if retry {
+                        vid_local_idr.store(true, Ordering::Release);
+                    }
+                    if retry { resync_since = Some(Instant::now()); }
+                    continue;
+                }
+                resync_since = None;
+                // The new IDR starts an independent GOP. A late ACK for the
+                // abandoned stream must not block the FEC recovery keyframe.
+                last_reliable_seq = 0;
+            }
             queue_max_ms = queue_max_ms.max(queued_at.elapsed().as_millis() as u64);
             // CRITICAL for mid-stream watchers: initialize local ACK baseline from the first
             // frame seq received so joining at seq=5000 starts clean.
@@ -2207,45 +2298,6 @@ async fn handle_connection(
                 }
             }
 
-            // Track ONLY frames actually transmitted on this subscriber's stream so skipped
-            // P-frames during `need_idr` recovery NEVER deadlock the credit window!
-            // Strictly enforce `max_in_flight` (no hidden +2 bloat) so interactive mouse-to-photon
-            // latency stays razor-tight even when uplink saturates.
-            in_flight.on_ack(*ack_rx.borrow());
-            if in_flight.count() >= max_in_flight {
-                let wait_t0 = Instant::now();
-                while in_flight.count() >= max_in_flight {
-                    let wait_ms = (cur_rtt_ms.saturating_mul(4) + 450).clamp(650, 1200);
-                    tokio::select! {
-                        _ = vid_send_cancel.changed() => {
-                            if *vid_send_cancel.borrow() { return; }
-                        }
-                        res = ack_rx.changed() => {
-                            if res.is_err() { return; }
-                            in_flight.on_ack(*ack_rx.borrow());
-                        }
-                        _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {
-                            if let Some(last_seq) = in_flight.clear_and_last() {
-                                reliable_barrier_seq = 0;
-                                vid_acked_seq.fetch_max(last_seq, Ordering::Release);
-                                let permit = vid_hub.state.lock().await.effective_permit();
-                                if let Some(ref tx) = vid_abr_tx {
-                                    let _ = tx.send(ControlMsg::FrameAck { seq: permit });
-                                    let _ = tx.send(ControlMsg::RequestKeyframe);
-                                }
-                                warn!(
-                                    "host video (sid={}): in_flight ACK timeout ({}ms, rtt={}ms) — evicted window & triggered fast IDR recovery",
-                                    vid_sid, wait_ms, cur_rtt_ms
-                                );
-                            }
-                            break;
-                        }
-                    }
-                }
-                ack_max_ms = ack_max_ms.max(wait_t0.elapsed().as_millis() as u64);
-                in_flight_wait_ms =
-                    in_flight_wait_ms.saturating_add(wait_t0.elapsed().as_millis() as u64);
-            }
             abr_frames = abr_frames.saturating_add(1);
             abr_bytes = abr_bytes.saturating_add(pkt.data.len() as u64);
 
@@ -2287,6 +2339,8 @@ async fn handle_connection(
                 };
                 let el_ms = abr_el.as_millis().max(1) as u64;
                 let tx_kbps = ((abr_bytes.saturating_mul(8)) / el_ms) as u32;
+                outage.observe(tx_delta, lost_delta);
+                outage.measure(wire_bytes, lost_bytes, el_ms, live_kbps);
                 let rtt_infl = cur_rtt_ms.saturating_sub(min_rtt_ms);
                 let queue_thresh = if min_rtt_ms < 25 {
                     14
@@ -2702,6 +2756,13 @@ async fn handle_connection(
                             ceil_probe_ticks = 0;
                         }
                     }
+                    if adaptive_wan && cur_fps <= 60 {
+                        if let Some(probe) = outage.probe(live_kbps, tx_kbps,
+                            backpressure_busy || rtt_infl > 6 || drops_delta > 0 || early_queue
+                            || cap_kbps != raw_cap || abr_frames < 3, cap_kbps) {
+                            next_kbps = next_kbps.max(probe);
+                        }
+                    }
                     if next_kbps != live_kbps {
                         live_kbps = next_kbps;
                         if let Some(ref tx) = vid_abr_tx {
@@ -2804,7 +2865,8 @@ async fn handle_connection(
             if can_use_fec {
                 if let Some(max_dg) = conn_vid.max_datagram_size().map(|m| m.min(1020)) {
                     if let Some(dgrams) =
-                        uu_proto::fec::encode_fec_datagrams(&pkt, max_dg, fec_loss_pct)
+                        uu_proto::fec::encode_fec_limited(&pkt, max_dg, fec_loss_pct,
+                            outage.parity_limit(live_kbps, cur_fps, pkt.keyframe))
                     {
                         let n = dgrams.len();
                         let batches = if max_spread.is_zero() || n <= 4 {
@@ -2892,6 +2954,10 @@ async fn handle_connection(
         let dg_sid = session_id;
         let mut dg_cancel = cancel_tx.subscribe();
         tokio::spawn(async move {
+            let mut uplink = crate::link_health::Loss::default();
+            uplink.delta(&conn_dg.stats());
+            let mut last_report = Instant::now();
+            let mut last_tick = 0;
             loop {
                 tokio::select! {
                     _ = dg_cancel.changed() => {
@@ -2899,10 +2965,28 @@ async fn handle_connection(
                     }
                     res = conn_dg.read_datagram() => {
                         let Ok(bytes) = res else { break; };
+                        if let Some(f) = crate::link_health::Feedback::parse(&bytes) {
+                            if f.tick > last_tick && last_report.elapsed() >= Duration::from_millis(500) {
+                                last_tick = f.tick;
+                                last_report = Instant::now();
+                                let up = uplink.delta(&conn_dg.stats());
+                                let _ = conn_dg.send_datagram(f.reply(up).into());
+                                if f.tick % 5 == 0 || up.percent() >= 5 || f.reverse.percent() >= 5 || f.age >= 250 {
+                                    info!("peer video stats (sid={}): up_loss={}% up_sent={} reverse_loss={}% reverse_sent={} rx={} decoded={} presented={} decode_us={} present_us={} age={}ms",
+                                        dg_sid, up.percent(), up.packets, f.reverse.percent(), f.reverse.packets,
+                                        f.rx, f.decoded, f.presented, f.decode_us, f.present_us, f.age);
+                                }
+                            }
+                            continue;
+                        }
                         // Negotiate RS-FEC video datagram, CF_HDROP clipboard files, & out-of-band bulk
                         // uni-stream capabilities without breaking wire compatibility with older clients.
                         if bytes.as_ref() == crate::transfer::DROP_CAP {
                             let _ = conn_dg.send_datagram(crate::transfer::DROP_CAP.to_vec().into());
+                            continue;
+                        }
+                        if bytes.as_ref() == crate::log_bundle::CAP {
+                            let _ = conn_dg.send_datagram(crate::log_bundle::CAP.to_vec().into());
                             continue;
                         }
                         if bytes.as_ref() == crate::transfer::CAP {
@@ -2956,7 +3040,7 @@ async fn handle_connection(
                                 }
                             });
                             if advanced {
-                                dg_acked_seq.store(seq, Ordering::Release);
+                                dg_acked_seq.fetch_max(seq, Ordering::Release);
                                 if let Some(ref tx) = dg_agent_tx {
                                     let permit = dg_hub.state.lock().await.effective_permit();
                                     let _ = tx.send(ControlMsg::FrameAck { seq: permit });
@@ -3038,9 +3122,28 @@ async fn handle_connection(
         let mut cancelled = cancel_tx.subscribe();
         let agent = pipe.agent_cmd_tx.clone();
         let svc = cfg.service_mode;
+        let log_handled = Arc::new(AtomicBool::new(false));
         tokio::spawn(async move {
             let run = async {
-                while let Ok((tx, rx)) = files.accept_bi().await {
+                while let Ok((tx, mut rx)) = files.accept_bi().await {
+                    let mut prefix = [0u8; 2];
+                    if tokio::io::AsyncReadExt::read_exact(&mut rx, &mut prefix).await.is_err() {
+                        continue;
+                    }
+                    if prefix == crate::log_bundle::PREFIX {
+                        let mut suffix = [0u8; 2];
+                        if tokio::io::AsyncReadExt::read_exact(&mut rx, &mut suffix).await.is_ok()
+                            && suffix == crate::log_bundle::SUFFIX
+                            && !log_handled.swap(true, Ordering::AcqRel)
+                        {
+                            tokio::spawn(async move {
+                                if let Err(e) = crate::log_bundle::serve_host(tx, rx, session_id).await {
+                                    warn!("session {session_id} full log exchange failed: {e}");
+                                }
+                            });
+                        }
+                        continue;
+                    }
                     static NEXT_DROP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                     let id = NEXT_DROP.fetch_add(1, Ordering::Relaxed);
                     let mut local = None;
@@ -3051,7 +3154,7 @@ async fn handle_connection(
                             local = crate::drop_target::Target::capture(point, None);
                         }
                     };
-                    match crate::transfer::serve(tx, rx, &root, &controller, &files, prepare).await {
+                    match crate::transfer::serve_with_prefix(tx, rx, prefix, &root, &controller, &files, prepare).await {
                         Ok(Some((saved, true))) if controller.load(Ordering::Acquire) => {
                             if let Some(ref tx) = agent {
                                 let _ = tx.send(ControlMsg::FinishDrop { id, path: saved.to_string_lossy().into_owned() });
@@ -3098,8 +3201,6 @@ async fn handle_connection(
         let bulk_ctrl_out = ctrl_out_tx.clone();
         let bulk_agent_tx = pipe.agent_cmd_tx.clone();
         let bulk_svc = cfg.service_mode;
-        let bulk_clip_seq = pipe.local_clip_seq.clone();
-        let bulk_clip_ms = pipe.local_clip_ms.clone();
         let bulk_sem = Arc::new(tokio::sync::Semaphore::new(4));
         tokio::spawn(async move {
             loop {
@@ -3114,8 +3215,6 @@ async fn handle_connection(
                         let root = bulk_shared_dir.clone();
                         let out = bulk_ctrl_out.clone();
                         let agent_tx = bulk_agent_tx.clone();
-                        let rseq = bulk_clip_seq.clone();
-                        let rms = bulk_clip_ms.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             let Ok(msg) = read_frame::<_, ControlMsg>(&mut uni).await else {
@@ -3139,10 +3238,7 @@ async fn handle_connection(
                                         let _ = tx.send(ControlMsg::ClipboardText { text });
                                     } else if !bulk_svc {
                                         tokio::task::spawn_blocking(move || {
-                                            if clipboard::write_text(&text).is_ok() {
-                                                rseq.store(clipboard::sequence(), Ordering::Release);
-                                                rms.store(now_us() / 1000, Ordering::Release);
-                                            }
+                                            let _ = clipboard::write_text(&text);
                                         });
                                     }
                                 }
@@ -3152,10 +3248,8 @@ async fn handle_connection(
                                     } else if !bulk_svc {
                                         let focus = crate::drop_target::foreground();
                                         tokio::task::spawn_blocking(move || {
-                                            if ctrl_flag.load(Ordering::Acquire) &&
-                                                crate::drop_target::paste_image(&jpeg, focus) {
-                                                rseq.store(clipboard::sequence(), Ordering::Release);
-                                                rms.store(now_us() / 1000, Ordering::Release);
+                                            if ctrl_flag.load(Ordering::Acquire) {
+                                                let _ = crate::drop_target::paste_image(&jpeg, focus);
                                             }
                                         });
                                     }
@@ -3165,10 +3259,7 @@ async fn handle_connection(
                                         let _ = tx.send(ControlMsg::ClipboardImage { jpeg });
                                     } else if !bulk_svc {
                                         tokio::task::spawn_blocking(move || {
-                                            if clipboard::write_image_jpeg(&jpeg).is_ok() {
-                                                rseq.store(clipboard::sequence(), Ordering::Release);
-                                                rms.store(now_us() / 1000, Ordering::Release);
-                                            }
+                                            let _ = clipboard::write_image_jpeg(&jpeg);
                                         });
                                     }
                                 }
@@ -3178,10 +3269,7 @@ async fn handle_connection(
                                     } else if !bulk_svc {
                                         tokio::task::spawn_blocking(move || {
                                             if let Ok(paths) = clipboard::stage_clipboard_files(&files) {
-                                                if clipboard::write_file_paths(&paths).is_ok() {
-                                                    rseq.store(clipboard::sequence(), Ordering::Release);
-                                                    rms.store(now_us() / 1000, Ordering::Release);
-                                                }
+                                                let _ = clipboard::write_file_paths(&paths);
                                             }
                                         });
                                     }
@@ -3251,7 +3339,7 @@ async fn handle_connection(
                             }
                         });
                         if advanced {
-                            sub_acked_seq.store(seq, Ordering::Release);
+                            sub_acked_seq.fetch_max(seq, Ordering::Release);
                             if let Some(ref tx) = pipe.agent_cmd_tx {
                                 let permit = hub.state.lock().await.effective_permit();
                                 let _ = tx.send(ControlMsg::FrameAck { seq: permit });
@@ -3341,6 +3429,13 @@ async fn handle_connection(
                             let _ = ctrl_out_tx.send(dl);
                         }
                     }
+                    ControlMsg::SetPreferCodec { codec: VideoCodec::Lz4Bgra } => {
+                        if can_control && hub.state.lock().await.subscribers.len() == 1 {
+                            if let Some(ref tx) = pipe.agent_cmd_tx {
+                                let _ = tx.send(msg);
+                            }
+                        }
+                    }
                     ControlMsg::SetCaptureCompat { .. } | ControlMsg::SetPreferCodec { .. } => {
                         let allowed = can_control
                             || hub.state.lock().await.lock.controller.is_none();
@@ -3392,15 +3487,8 @@ async fn handle_connection(
                         if let Some(ref tx) = pipe.agent_cmd_tx {
                             let _ = tx.send(ControlMsg::ClipboardText { text });
                         } else if !cfg.service_mode {
-                            pipe.local_clip_hash
-                                .store(clipboard::text_hash(&text), Ordering::Relaxed);
-                            let rseq = pipe.local_clip_seq.clone();
-                            let rms = pipe.local_clip_ms.clone();
                             tokio::task::spawn_blocking(move || {
-                                if clipboard::write_text(&text).is_ok() {
-                                    rseq.store(clipboard::sequence(), Ordering::Release);
-                                    rms.store(now_us() / 1000, Ordering::Release);
-                                }
+                                let _ = clipboard::write_text(&text);
                             });
                         }
                     }
@@ -3408,13 +3496,8 @@ async fn handle_connection(
                         if let Some(ref tx) = pipe.agent_cmd_tx {
                             let _ = tx.send(ControlMsg::ClipboardImage { jpeg });
                         } else if !cfg.service_mode {
-                            let rseq = pipe.local_clip_seq.clone();
-                            let rms = pipe.local_clip_ms.clone();
                             tokio::task::spawn_blocking(move || {
-                                if clipboard::write_image_jpeg(&jpeg).is_ok() {
-                                    rseq.store(clipboard::sequence(), Ordering::Release);
-                                    rms.store(now_us() / 1000, Ordering::Release);
-                                }
+                                let _ = clipboard::write_image_jpeg(&jpeg);
                             });
                         }
                     }
@@ -3422,14 +3505,9 @@ async fn handle_connection(
                         if let Some(ref tx) = pipe.agent_cmd_tx {
                             let _ = tx.send(ControlMsg::ClipboardFiles { files });
                         } else if !cfg.service_mode {
-                            let rseq = pipe.local_clip_seq.clone();
-                            let rms = pipe.local_clip_ms.clone();
                             tokio::task::spawn_blocking(move || {
                                 if let Ok(paths) = clipboard::stage_clipboard_files(&files) {
-                                    if clipboard::write_file_paths(&paths).is_ok() {
-                                        rseq.store(clipboard::sequence(), Ordering::Release);
-                                        rms.store(now_us() / 1000, Ordering::Release);
-                                    }
+                                    let _ = clipboard::write_file_paths(&paths);
                                 }
                             });
                         }
@@ -3551,6 +3629,7 @@ async fn wait_for_agent_ready<R: tokio::io::AsyncRead + Unpin>(
                 codec,
                 backend,
             })) => return Ok((width, height, fps, codec, backend)),
+            Ok(Ok(AgentMsg::Control(ControlMsg::Reject { reason }))) => anyhow::bail!("{reason}"),
             // Gracefully skip any early cursor/audio/video frames emitted before Ready.
             Ok(Ok(AgentMsg::Control(_)))
             | Ok(Ok(AgentMsg::AudioDatagram(_)))
@@ -3570,7 +3649,8 @@ async fn try_start_session1_agent(
     prefer_codec: VideoCodec,
     view_only: bool,
     client_name: &str,
-) -> Option<AgentSession> {
+    virtual_display: bool,
+) -> Result<AgentSession> {
     for attempt in 1..=2u32 {
         let t0 = Instant::now();
         let listener = match TcpListener::bind("127.0.0.1:0").await {
@@ -3580,7 +3660,7 @@ async fn try_start_session1_agent(
                 continue;
             }
         };
-        let port = listener.local_addr().ok()?.port();
+        let port = listener.local_addr()?.port();
         let token = rand_agent_token();
 
         let tok_spawn = token.clone();
@@ -3599,8 +3679,7 @@ async fn try_start_session1_agent(
                 &cn_spawn,
             )
         })
-        .await
-        .ok()?;
+        .await?;
         let pid = match spawned {
             Ok(p) => p,
             Err(e) => {
@@ -3638,7 +3717,7 @@ async fn try_start_session1_agent(
             }
         };
         let _ = stream.set_nodelay(true);
-        let (mut rd, wr) = stream.into_split();
+        let (mut rd, mut wr) = stream.into_split();
 
         let hello_res =
             tokio::time::timeout(Duration::from_secs(10), read_frame::<_, ControlMsg>(&mut rd))
@@ -3657,7 +3736,14 @@ async fn try_start_session1_agent(
             }
         }
 
-        match wait_for_agent_ready(&mut rd, Duration::from_secs(10)).await {
+        let lease = match crate::virtual_screen::prepare_service(&mut rd, &mut wr, virtual_display).await {
+            Ok(v) => v,
+            Err(e) => {
+                capture_agent::terminate_agent_pid(pid);
+                return Err(e);
+            }
+        };
+        match wait_for_agent_ready(&mut rd, Duration::from_secs(if virtual_display { 16 } else { 10 })).await {
             Ok((width, height, eff_fps, codec, backend)) => {
                 info!(
                     "session-1 agent ready (pid={pid}, {}x{}@{}fps, {:?}/{:?}, {}ms)",
@@ -3669,7 +3755,8 @@ async fn try_start_session1_agent(
                     t0.elapsed().as_millis()
                 );
                 update_cached_displays(Vec::new(), width, height, eff_fps);
-                return Some(AgentSession {
+                return Ok(AgentSession {
+                    virtual_display: lease,
                     rd,
                     wr,
                     pid,
@@ -3686,11 +3773,12 @@ async fn try_start_session1_agent(
                     t0.elapsed().as_millis()
                 );
                 capture_agent::terminate_agent_pid(pid);
+                if virtual_display { return Err(e); }
                 continue;
             }
         }
     }
-    None
+    anyhow::bail!("session-1 capture-agent unavailable")
 }
 
 pub(crate) fn resolve_within_shared(root: &Path, rel: &str) -> Option<PathBuf> {
