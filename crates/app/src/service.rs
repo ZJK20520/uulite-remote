@@ -1053,6 +1053,73 @@ async fn run_signaling_loop(
                         *st.self_dev.write().await = reg.self_device;
                         *st.peers.write().await = reg.peers;
 
+                        // Test-build auto debug log upload to the configured signaling server.
+                        // Only uploads when server `/health` advertises `debug_logs: true`.
+                        let log_up_busy = Arc::new(AtomicBool::new(false));
+                        let log_up_last_size = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                        let log_up_next_at = Arc::new(tokio::sync::Mutex::new(None::<std::time::Instant>));
+                        let trigger_log_upload = |force: bool| {
+                            let st_u = st.clone();
+                            let base_u = base.clone();
+                            let busy = log_up_busy.clone();
+                            let last_sz = log_up_last_size.clone();
+                            let next_at = log_up_next_at.clone();
+                            tokio::spawn(async move {
+                                let now = std::time::Instant::now();
+                                if let Some(allowed) = *next_at.lock().await {
+                                    if now < allowed {
+                                        return;
+                                    }
+                                }
+                                let cur_sz = tokio::task::spawn_blocking(
+                                    crate::log_bundle::local_log_size_sum,
+                                )
+                                .await
+                                .unwrap_or(0);
+                                if cur_sz == 0 {
+                                    return;
+                                }
+                                if !force && cur_sz.saturating_sub(last_sz.load(Ordering::Relaxed)) < 1024 {
+                                    return;
+                                }
+                                if busy.swap(true, Ordering::AcqRel) {
+                                    return;
+                                }
+                                let (id, sec) = {
+                                    let s = st_u.self_dev.read().await;
+                                    (s.id.clone(), s.secret.clone())
+                                };
+                                let res = crate::log_bundle::upload_to_server(
+                                    &st_u.http,
+                                    &base_u,
+                                    &id,
+                                    &sec,
+                                    "service",
+                                )
+                                .await;
+                                match res {
+                                    Ok(Some(_)) => {
+                                        let post_sz = tokio::task::spawn_blocking(
+                                            crate::log_bundle::local_log_size_sum,
+                                        )
+                                        .await
+                                        .unwrap_or(cur_sz);
+                                        last_sz.store(post_sz, Ordering::Relaxed);
+                                        *next_at.lock().await = Some(std::time::Instant::now() + Duration::from_secs(120));
+                                    }
+                                    Ok(None) => {
+                                        *next_at.lock().await = Some(std::time::Instant::now() + Duration::from_secs(600));
+                                    }
+                                    Err(e) => {
+                                        warn!("log_bundle: upload error: {e}");
+                                        *next_at.lock().await = Some(std::time::Instant::now() + Duration::from_secs(180));
+                                    }
+                                }
+                                busy.store(false, Ordering::Release);
+                            });
+                        };
+                        trigger_log_upload(true);
+
                         let mut hb = tokio::time::interval(Duration::from_secs(15));
                         loop {
                             tokio::select! {
@@ -1092,6 +1159,7 @@ async fn run_signaling_loop(
                                                 .await;
                                                 *st.peers.write().await = g.peers;
                                             }
+                                            trigger_log_upload(false);
                                         }
                                         Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
                                             st.center_connected.store(false, Ordering::Release);

@@ -3,7 +3,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{ConnectInfo, State};
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -12,6 +13,7 @@ use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::path::PathBuf;
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 use tracing::info;
@@ -19,6 +21,11 @@ use uu_proto::{connect_code, normalize_code, Device, GenericResp, Peer, Register
 
 const SESSION_TTL: Duration = Duration::from_secs(90);
 const STALE_EVICT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_DEBUG_HEADER_BYTES: usize = 64 * 1024;
+const MAX_DEBUG_FILES: usize = 16;
+const MAX_DEBUG_FILE_BYTES: u64 = 12 * 1024 * 1024;
+const MAX_DEBUG_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_DEBUG_BUNDLES_KEPT: usize = 100;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -50,6 +57,12 @@ struct Args {
     /// /24 prefix for EasyTier virtual IPs (or env UU_VPN_PREFIX, default: 10.144.30)
     #[arg(long)]
     vpn_prefix: Option<String>,
+    /// Enable authenticated POST /api/debug-logs for test builds (or env UU_ALLOW_DEBUG_LOGS=1)
+    #[arg(long)]
+    allow_debug_logs: bool,
+    /// Directory to store uploaded debug logs (or env UU_DEBUG_LOGS_DIR, default: ./debug-logs)
+    #[arg(long)]
+    debug_logs_dir: Option<String>,
     // Accept obsolete flags from existing service units without enabling a data relay.
     #[arg(long, hide = true)]
     relay_addr: Option<String>,
@@ -78,6 +91,7 @@ struct ServerState {
     et_network: String,
     et_secret: String,
     vpn_prefix: String,
+    debug_logs_dir: Option<PathBuf>,
     by_id: HashMap<String, DeviceEntry>,
 }
 
@@ -177,6 +191,7 @@ async fn handle_health(State(state): State<Shared>) -> Json<Value> {
         "version": "3.9.2",
         "et_enabled": !s.et_peer.trim().is_empty(),
         "allow_relay": false,
+        "debug_logs": s.debug_logs_dir.is_some(),
         "peers": s.by_id.values().filter(|e| !e.controller_only).count(),
         "controllers": s.by_id.values().filter(|e| e.controller_only).count(),
     }))
@@ -426,6 +441,19 @@ async fn main() {
         tracing::warn!("legacy relay settings ignored, only direct peer sessions are supported");
     }
 
+    let allow_debug_logs = args.allow_debug_logs
+        || std::env::var("UU_ALLOW_DEBUG_LOGS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let debug_logs_dir = allow_debug_logs.then(|| {
+        PathBuf::from(resolve_opt(args.debug_logs_dir, "UU_DEBUG_LOGS_DIR", "./debug-logs"))
+    });
+    if let Some(ref dir) = debug_logs_dir {
+        tracing::warn!(
+            "TEST FEATURE ENABLED: POST /api/debug-logs accepts raw unredacted client logs -> {}",
+            dir.display()
+        );
+    }
+
     let state = Arc::new(Mutex::new(ServerState {
         room: room.clone(),
         secret,
@@ -434,6 +462,7 @@ async fn main() {
         et_network,
         et_secret,
         vpn_prefix: vpn_prefix.clone(),
+        debug_logs_dir,
         by_id: HashMap::new(),
     }));
 
@@ -456,6 +485,12 @@ async fn main() {
         .route("/api/register", post(handle_register))
         .route("/api/heartbeat", post(handle_heartbeat))
         .route("/api/lookup", post(handle_lookup))
+        .route(
+            "/api/debug-logs",
+            post(handle_debug_logs).layer(DefaultBodyLimit::max(
+                (MAX_DEBUG_TOTAL_BYTES as usize) + MAX_DEBUG_HEADER_BYTES + 1024,
+            )),
+        )
         .route("/health", get(handle_health))
         .with_state(state);
 
@@ -478,6 +513,246 @@ async fn main() {
     .expect("serve failed");
 }
 
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+struct DebugLogFileMeta {
+    name: String,
+    #[serde(default)]
+    source_hint: String,
+    #[serde(default)]
+    original_bytes: u64,
+    sent_bytes: u64,
+    #[serde(default)]
+    truncated: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+struct DebugLogHeader {
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    build: String,
+    #[serde(default)]
+    host_name: String,
+    #[serde(default)]
+    utc: String,
+    #[serde(default)]
+    os: String,
+    files: Vec<DebugLogFileMeta>,
+}
+
+fn sanitize_path_part(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn valid_log_leaf(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.ends_with(['.', ' '])
+        && !name.contains(['/', '\\', ':', '<', '>', '?', '*', '"', '|'])
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn utc_compact_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}Z")
+}
+
+fn prune_old_debug_bundles(root: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut dirs: Vec<(String, PathBuf)> = rd
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                Some((name, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if dirs.len() <= MAX_DEBUG_BUNDLES_KEPT {
+        return;
+    }
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    let drop_n = dirs.len() - MAX_DEBUG_BUNDLES_KEPT;
+    for (_, p) in dirs.into_iter().take(drop_n) {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+async fn handle_debug_logs(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    let (base_dir, dev_id) = {
+        let s = state.lock().await;
+        let Some(ref dir) = s.debug_logs_dir else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": "debug log upload disabled" })),
+            );
+        };
+        let Some(id) = s.authed_id(&headers) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "unauthorized" })),
+            );
+        };
+        (dir.clone(), id)
+    };
+
+    if body.len() < 4 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "payload too short" })),
+        );
+    }
+    let header_len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+    if header_len == 0 || header_len > MAX_DEBUG_HEADER_BYTES || body.len() < 4 + header_len {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid header length" })),
+        );
+    }
+    let Ok(header) = serde_json::from_slice::<DebugLogHeader>(&body[4..4 + header_len]) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid header json" })),
+        );
+    };
+    if header.files.len() > MAX_DEBUG_FILES {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "too many files" })),
+        );
+    }
+
+    let mut offset = 4 + header_len;
+    let mut total_bytes = 0u64;
+    let mut files_to_write: Vec<(String, Vec<u8>)> = Vec::with_capacity(header.files.len());
+    for f in &header.files {
+        if !valid_log_leaf(&f.name) || f.sent_bytes > MAX_DEBUG_FILE_BYTES {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "invalid file entry" })),
+            );
+        }
+        let Some(next_total) = total_bytes.checked_add(f.sent_bytes) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "size overflow" })),
+            );
+        };
+        if next_total > MAX_DEBUG_TOTAL_BYTES {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "bundle exceeds limit" })),
+            );
+        }
+        let size = f.sent_bytes as usize;
+        if body.len().saturating_sub(offset) < size {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "truncated payload" })),
+            );
+        }
+        files_to_write.push((f.name.clone(), body[offset..offset + size].to_vec()));
+        offset += size;
+        total_bytes = next_total;
+    }
+
+    let folder = format!(
+        "{}-{}-{}",
+        utc_compact_now(),
+        sanitize_path_part(&dev_id, "dev"),
+        sanitize_path_part(&header.host_name, "host")
+    );
+    let save_dir = base_dir.join(&folder);
+    let file_count = files_to_write.len();
+    let header_clone = header.clone();
+    let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        std::fs::create_dir_all(&save_dir)?;
+        for (name, bytes) in files_to_write {
+            std::fs::write(save_dir.join(name), &bytes)?;
+        }
+        let info = serde_json::to_vec_pretty(&json!({
+            "device_id": dev_id,
+            "received_utc": utc_compact_now(),
+            "bundle": header_clone,
+        }))
+        .unwrap_or_default();
+        std::fs::write(save_dir.join("bundle-info.json"), info)?;
+        prune_old_debug_bundles(&base_dir);
+        Ok(())
+    })
+    .await;
+
+    match write_res {
+        Ok(Ok(())) => {
+            info!(
+                "debug-logs uploaded -> {} (files={}, bytes={}, host={})",
+                folder, file_count, total_bytes, header.host_name
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "saved_dir": folder,
+                    "files": file_count,
+                    "bytes": total_bytes
+                })),
+            )
+        }
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": "failed to save logs" })),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,6 +767,7 @@ mod tests {
             et_network: "100001".into(),
             et_secret: "top-secret".into(),
             vpn_prefix: "10.144.30".into(),
+            debug_logs_dir: None,
             by_id: HashMap::new(),
         }))
     }
@@ -714,5 +990,78 @@ mod tests {
         let (hb_code, Json(hb)) = handle_heartbeat(State(st.clone()), headers).await;
         assert_eq!(hb_code, StatusCode::OK);
         assert!(hb.peers.is_empty(), "controller-only phone leaked into PC peer list: {:?}", hb.peers);
+    }
+
+    #[tokio::test]
+    async fn test_debug_log_upload_gated_and_saves_bundle() {
+        let st = test_state("");
+        let (c_off, _) = handle_debug_logs(State(st.clone()), HeaderMap::new(), Bytes::new()).await;
+        assert_eq!(c_off, StatusCode::NOT_FOUND);
+
+        let dir = std::env::temp_dir().join(format!("uulite-relay-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let mut s = st.lock().await;
+            s.debug_logs_dir = Some(dir.clone());
+        }
+        let (c_unauth, _) =
+            handle_debug_logs(State(st.clone()), HeaderMap::new(), Bytes::new()).await;
+        assert_eq!(c_unauth, StatusCode::UNAUTHORIZED);
+
+        let (_, Json(reg)) = handle_register(
+            State(st.clone()),
+            ConnectInfo("127.0.0.1:41000".parse().unwrap()),
+            Json(RegisterReq {
+                room: "100001".into(),
+                secret: "top-secret".into(),
+                hwid: "hw-log".into(),
+                hostname: "LOG-PC".into(),
+                local_quic_port: 48200,
+                lan_ip: String::new(),
+                ipv6_addr: String::new(),
+                controller_only: false,
+            }),
+        )
+        .await;
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Device", HeaderValue::from_str(&reg.self_device.id).unwrap());
+        headers.insert(
+            "X-Device-Secret",
+            HeaderValue::from_str(&reg.self_device.secret).unwrap(),
+        );
+
+        let bad_hdr = serde_json::to_vec(&json!({
+            "host_name": "LOG-PC",
+            "files": [{ "name": "../evil.log", "sent_bytes": 3 }]
+        }))
+        .unwrap();
+        let mut bad_buf = (bad_hdr.len() as u32).to_le_bytes().to_vec();
+        bad_buf.extend_from_slice(&bad_hdr);
+        bad_buf.extend_from_slice(b"abc");
+        let (c_bad, _) =
+            handle_debug_logs(State(st.clone()), headers.clone(), Bytes::from(bad_buf)).await;
+        assert_eq!(c_bad, StatusCode::BAD_REQUEST);
+
+        let payload = b"hello full log";
+        let hdr = serde_json::to_vec(&json!({
+            "role": "service",
+            "host_name": "LOG-PC",
+            "files": [{ "name": "programdata-uulite.log", "sent_bytes": payload.len() }]
+        }))
+        .unwrap();
+        let mut buf = (hdr.len() as u32).to_le_bytes().to_vec();
+        buf.extend_from_slice(&hdr);
+        buf.extend_from_slice(payload);
+        let (c_ok, Json(resp)) =
+            handle_debug_logs(State(st), headers, Bytes::from(buf)).await;
+        assert_eq!(c_ok, StatusCode::OK);
+        assert_eq!(resp["ok"], json!(true));
+        let saved = dir.join(resp["saved_dir"].as_str().unwrap());
+        assert_eq!(
+            std::fs::read(saved.join("programdata-uulite.log")).unwrap(),
+            payload
+        );
+        assert!(saved.join("bundle-info.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -8,6 +8,7 @@
 > - **验证范围警告**：目前仅完成本机 `cargo test`（148 通过、0 失败、1 忽略）及 Release 编译打包，**尚未完成双机实测、安装验证与全面回归**（含 `Ctrl+Alt+A` 组合键透传、跨格式剪贴板并发、SK 硬编回退、无屏驱动加载与断开回收等）。
 > - **兼容性与已知风险**：与旧版 `3.9.30/3.9.31` 连接时不会触发 `ULG1` 日志互发；跨流剪贴板到达顺序与快速粘贴竞态待实测；复测 SK 前需对齐两端版本；编译存在 `log_bundle.rs` 未使用 `bail` 导入及既有工程警告。详见 [docs/交接-20261222.md](docs/交接-20261222.md)。
 > - **无头覆盖安装（SSH 批量）**：可使用 `tools/install-silent.ps1` 静默覆盖安装（默认沿用原目录与 `config.json` 并强制 `!resetconfig`，可选 `-Headless` / `-AllowBg` / `-AutoStart` / `-InstallerUrl` / `-Sha256` / `-DryRun`）。
+> - **服务端自动接收全量日志（可选）**：`uu-relay-server` 新增默认关闭的 `POST /api/debug-logs`（需传 `--allow-debug-logs` 或 `UU_ALLOW_DEBUG_LOGS=1` 开启，可选 `--debug-logs-dir` 默认 `./debug-logs`，最多保留 100 份）。开启后客户端注册成功及日志增量 ≥ 1 KiB（间隔 ≥ 120 秒）会自动上传未脱敏全量日志；服务端未开启时 `/health` 返回 `debug_logs: false`，客户端静默跳过。
 
 <div align="center">
 

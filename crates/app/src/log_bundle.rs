@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{info, warn};
@@ -420,6 +420,118 @@ pub async fn exchange_viewer(conn: &quinn::Connection) -> Result<SavedBundle> {
         // Peer may close immediately after sending; saved files are already flushed.
     }
     Ok(saved)
+}
+
+/// Current total size of local log files, used to avoid re-uploading identical logs.
+pub fn local_log_size_sum() -> u64 {
+    collect_local_files()
+        .into_iter()
+        .map(|f| f.meta.original_bytes)
+        .sum()
+}
+
+fn build_bundle_snapshot(role: &str) -> Result<(BundleHeader, Vec<Vec<u8>>)> {
+    let local_files = collect_local_files();
+    let mut metas = Vec::with_capacity(local_files.len());
+    let mut blobs = Vec::with_capacity(local_files.len());
+    for entry in local_files {
+        match read_file_tail_sync(&entry.path, entry.meta.original_bytes, entry.meta.sent_bytes) {
+            Ok(bytes) => {
+                let sent = bytes.len() as u64;
+                let mut meta = entry.meta;
+                meta.truncated = meta.truncated || sent < meta.original_bytes;
+                meta.sent_bytes = sent;
+                metas.push(meta);
+                blobs.push(bytes);
+            }
+            Err(e) => {
+                warn!("log_bundle: failed to read {}: {e}", entry.path.display());
+            }
+        }
+    }
+    let header = BundleHeader {
+        role: role.to_owned(),
+        version: crate::APP_VERSION.into(),
+        build: crate::APP_BUILD.into(),
+        host_name: local_computer_name(),
+        utc: utc_compact_now(),
+        os: std::env::consts::OS.into(),
+        files: metas,
+    };
+    Ok((header, blobs))
+}
+
+/// Upload full local logs to the configured `uu-relay-server` when the server opts in
+/// via `--allow-debug-logs` / `UU_ALLOW_DEBUG_LOGS=1` (`/health` reports `debug_logs: true`).
+/// Returns `Ok(Some(bytes_sent))` on upload, `Ok(None)` when disabled or empty.
+pub async fn upload_to_server(
+    http: &reqwest::Client,
+    base_url: &str,
+    device_id: &str,
+    device_secret: &str,
+    role: &str,
+) -> Result<Option<u64>> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() || device_id.is_empty() || device_secret.is_empty() {
+        return Ok(None);
+    }
+
+    // Check /health first so legacy servers or disabled configs incur zero upload traffic.
+    let health = http
+        .get(format!("{base}/health"))
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await?;
+    if !health.status().is_success() {
+        return Ok(None);
+    }
+    let health_json: serde_json::Value = health.json().await.unwrap_or_default();
+    if health_json.get("debug_logs").and_then(|v| v.as_bool()) != Some(true) {
+        return Ok(None);
+    }
+
+    let role_owned = role.to_owned();
+    let encoded = tokio::task::spawn_blocking(move || -> Result<Option<(usize, u64, Vec<u8>)>> {
+        let (header, blobs) = build_bundle_snapshot(&role_owned)?;
+        if blobs.is_empty() {
+            return Ok(None);
+        }
+        let header_json = serde_json::to_vec(&header)?;
+        ensure!(header_json.len() <= MAX_HEADER_BYTES, "log bundle header too large");
+        let payload_bytes: u64 = blobs.iter().map(|b| b.len() as u64).sum();
+        let mut buf = Vec::with_capacity(4 + header_json.len() + payload_bytes as usize);
+        buf.extend_from_slice(&(header_json.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&header_json);
+        for b in blobs {
+            buf.extend_from_slice(&b);
+        }
+        Ok(Some((header.files.len(), payload_bytes, buf)))
+    })
+    .await
+    .context("encode log bundle task failed")??;
+
+    let Some((file_count, payload_bytes, body)) = encoded else {
+        return Ok(None);
+    };
+
+    let resp = http
+        .post(format!("{base}/api/debug-logs"))
+        .header("X-Device", device_id)
+        .header("X-Device-Secret", device_secret)
+        .header("Content-Type", "application/octet-stream")
+        .timeout(Duration::from_secs(45))
+        .body(body)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        warn!("log_bundle: server upload rejected with HTTP {}", resp.status());
+        return Ok(None);
+    }
+    info!(
+        "log_bundle: uploaded full logs to server (files={}, bytes={})",
+        file_count, payload_bytes
+    );
+    Ok(Some(payload_bytes))
 }
 
 #[cfg(test)]
