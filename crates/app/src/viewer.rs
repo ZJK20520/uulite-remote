@@ -4893,10 +4893,13 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                         "set_quality" => {
                             if let Ok(q) = arg.parse::<u8>() {
                                 quality_mode = q.min(4);
-                                // The MF paths accept NV12. Only TileJpeg honors 4:4:4.
-                                if quality_mode == 4 {
-                                    codec_pref_label = "tile".into();
-                                    let _ = ctrl_tx.send(ControlMsg::SetPreferCodec { codec: VideoCodec::TileJpeg });
+                                // Keep hardware video codec (H.264/HEVC) on P2P/WAN instead of forcing
+                                // high-bandwidth TileJpeg, and boost CAS sharpening for crisp text.
+                                if quality_mode == 4 && sharpness < 3 {
+                                    sharpness = 3;
+                                    if let Some(ref mut d3d) = d3d_presenter {
+                                        d3d.set_sharpness(sharpness);
+                                    }
                                 }
                                 let _ = ctrl_tx.send(ControlMsg::SetStreamParams {
                                     width: u32::MAX,
@@ -4909,7 +4912,7 @@ pub fn run_viewer(target: SocketAddr, room_secret: String, opts: ViewerOpts) -> 
                                     1 => "流畅模式（低带宽高帧率）",
                                     2 => "均衡模式",
                                     3 => "超清模式",
-                                    4 => "文字优先（TileJpeg 4:4:4）",
+                                    4 => "文字优先（保持硬解 + 强效锐化）",
                                     _ => "智能自适应模式",
                                 };
                                 toast_open = true;
@@ -5932,8 +5935,9 @@ async fn first_connected<T>(
     }
 }
 
-/// Give a late native candidate a bounded opportunity to demonstrate better
-/// path quality. Only the selected connection sends the application Hello.
+/// Race primary/alternate routes with a bounded grace window so a fast-handshake
+/// but lossy route (e.g. udp6 with 25% loss) cannot preempt a cleaner route (e.g. udp4/overlay).
+/// Only the selected connection sends the application Hello.
 async fn prefer_native_route<T: Clone, Q>(
     native: impl std::future::Future<Output = Result<T>>,
     overlay: impl std::future::Future<Output = Result<T>>,
@@ -5948,13 +5952,29 @@ where
     tokio::select! {
         biased;
         n = &mut native => match n {
-            Ok(v) => Ok(v),
+            Ok(n) => {
+                let compare = async {
+                    let measure_native = async { Ok::<_, anyhow::Error>(sample(n.clone()).await) };
+                    let measure_overlay = async {
+                        let o = overlay.await?;
+                        let quality = sample(o.clone()).await;
+                        Ok::<_, anyhow::Error>((o, quality))
+                    };
+                    let (native_quality, (o, overlay_quality)) =
+                        tokio::try_join!(measure_native, measure_overlay)?;
+                    Ok::<_, anyhow::Error>((!better(&native_quality, &overlay_quality)).then_some(o))
+                };
+                match tokio::time::timeout(grace, compare).await {
+                    Ok(Ok(Some(o))) => Ok(o),
+                    _ => Ok(n),
+                }
+            }
             Err(e) => overlay.await.map_err(|other| anyhow::anyhow!("{e}; {other}")),
         },
         o = &mut overlay => match o {
             Ok(o) => {
                 let compare = async {
-                    let measure_overlay = async { Ok(sample(o.clone()).await) };
+                    let measure_overlay = async { Ok::<_, anyhow::Error>(sample(o.clone()).await) };
                     let measure_native = async {
                         let n = native.await?;
                         let quality = sample(n.clone()).await;
@@ -6027,33 +6047,56 @@ async fn dial_session(
         }
         dial(addr).await
     };
-    let explicit = async {
-        match (primary_native, advertised_v6) {
-            (Some(a), Some(b)) => first_connected(dial_native(a), dial_native(b)).await,
+    let discovered_cands = crate::et::probe_route_candidates(ov.port(), port).await;
+    let live_v4 = discovered_cands.0.v4
+        .filter(|a| Some(*a) != primary_native && Some(*a) != advertised_v6);
+    let live_v6 = discovered_cands.0.v6
+        .filter(|a| Some(*a) != primary_native && Some(*a) != advertised_v6);
+    let v4_cand = primary_native.filter(|a| a.is_ipv4()).or(live_v4);
+    let v6_cand = primary_native.filter(|a| a.is_ipv6()).or(advertised_v6).or(live_v6);
+
+    let best_native = async {
+        match (v4_cand, v6_cand) {
+            (Some(v4), Some(v6)) => {
+                prefer_native_route(
+                    dial_native(v4),
+                    dial_native(v6),
+                    Duration::from_millis(650),
+                    |(conn, addr)| async move {
+                        let q = uu_net::route_quality::sample(&conn).await;
+                        info!(
+                            "route probe: {} delay={}ms loss={}/{} ({}%) score={}",
+                            addr, q.delay_ms, q.loss_signals, q.sent, q.loss_pct(), q.score()
+                        );
+                        q
+                    },
+                    uu_net::route_quality::is_better,
+                )
+                .await
+            }
             (Some(a), None) | (None, Some(a)) => dial_native(a).await,
             (None, None) => bail!("no registered native route"),
         }
     };
-    let discovered = async {
-        let (live, _) = crate::et::probe_route(ov.port(), port).await;
-        match live.filter(|a| Some(*a) != primary_native && Some(*a) != advertised_v6) {
-            Some(addr) => dial_native(addr).await,
-            None => bail!("no additional native route discovered"),
-        }
-    };
     let overlay_dial = async {
-        if primary_native.is_some() {
-            // Let a LAN/native candidate go first without withholding overlay.
-            tokio::time::sleep(Duration::from_millis(90)).await;
+        if v4_cand.is_some() || v6_cand.is_some() {
+            // Let native candidate start slightly ahead without starving overlay comparison.
+            tokio::time::sleep(Duration::from_millis(60)).await;
         }
         dial(ov).await
     };
-    let native = first_connected(explicit, discovered);
     match prefer_native_route(
-        native,
+        best_native,
         overlay_dial,
-        Duration::from_millis(360),
-        |(conn, _)| async move { uu_net::route_quality::sample(&conn).await },
+        Duration::from_millis(650),
+        |(conn, addr)| async move {
+            let q = uu_net::route_quality::sample(&conn).await;
+            info!(
+                "route probe: {} delay={}ms loss={}/{} ({}%) score={}",
+                addr, q.delay_ms, q.loss_signals, q.sent, q.loss_pct(), q.score()
+            );
+            q
+        },
         uu_net::route_quality::prefer_native,
     ).await {
         Ok(winner) => Ok(winner),
@@ -6140,14 +6183,29 @@ async fn alternate_route(
     let native = std::env::var("UULITE_NATIVE_V6_CANDIDATE").ok()
         .and_then(|s| s.parse::<SocketAddr>().ok())
         .filter(|a| matches!(a, SocketAddr::V6(v) if uu_net::is_global_unicast_ipv6(*v.ip())));
+    let ov_port = [Some(target), fallback].into_iter().flatten()
+        .find(|a| a.ip().is_loopback() && (30001..=30254).contains(&a.port()))
+        .map(|a| a.port());
+    let (discovered, tunnel) = match ov_port {
+        Some(p) => crate::et::probe_route_candidates(p, 48200).await,
+        None => (crate::et::DirectCandidates::default(), None),
+    };
     let mut seen = HashSet::from([addr]);
-    for other in [Some(target), fallback, native].into_iter().flatten() {
+    // Prefer direct IPv4 first when switching away from a lossy path, then other known routes.
+    let candidates = [discovered.v4, Some(target), fallback, discovered.v6, native];
+    for other in candidates.into_iter().flatten() {
         if !seen.insert(other) { continue; }
         if other.ip().is_loopback() {
             if !(30001..=30254).contains(&other.port()) { continue; }
-            let (_, tunnel) = crate::et::probe_route(other.port(), 48200).await;
-            if !tunnel.is_some_and(|t| matches!(t.proto.as_str(),
+            if !tunnel.as_ref().is_some_and(|t| matches!(t.proto.as_str(),
                 "udp" | "udp6" | "quic" | "quic6" | "wg" | "tcp" | "tcp6")) { continue; }
+            // Avoid bouncing from a lossy direct IPv6 path onto an overlay running the same udp6 tunnel
+            // when another direct address family is still left to try.
+            if addr.is_ipv6() && tunnel.as_ref().is_some_and(|t| t.proto == "udp6")
+                && candidates.into_iter().flatten().any(|c| c.is_ipv4() && !c.ip().is_loopback() && c != addr)
+            {
+                continue;
+            }
         }
         if let Ok(Some(conn)) = tokio::time::timeout(Duration::from_millis(800),
             crate::link_health::probe(&ep, &active, other)).await {
@@ -7573,7 +7631,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn route_grace_is_bounded_and_native_success_does_not_wait_for_overlay() {
+    async fn lossy_native_arriving_first_yields_to_clean_overlay() {
+        let measure = |v: (&str, u64)| std::future::ready(v.1);
+        let better = |native: &u64, overlay: &u64| native < overlay;
+        let overlay = async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            Ok(("overlay", 14))
+        };
+        let winner = prefer_native_route(
+            async { Ok(("native_v6_lossy", 405)) },
+            overlay,
+            Duration::from_millis(180),
+            measure,
+            better,
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner.0, "overlay");
+    }
+
+    #[tokio::test]
+    async fn route_grace_is_bounded_and_native_success_beats_stalled_overlay() {
         use std::sync::atomic::AtomicBool;
         struct CancelOnDrop(Arc<AtomicBool>);
         impl Drop for CancelOnDrop {
@@ -7593,7 +7671,7 @@ mod tests {
         assert_eq!(winner.0, "overlay");
         assert!(cancelled.load(Ordering::Relaxed));
         let winner = tokio::time::timeout(Duration::from_secs(1), prefer_native_route(
-            async { Ok(("native", 5)) }, std::future::pending(), Duration::from_millis(480), measure, better
+            async { Ok(("native", 5)) }, std::future::pending(), Duration::from_millis(30), measure, better
         )).await.unwrap().unwrap();
         assert_eq!(winner.0, "native");
         let winner = prefer_native_route(async { bail!("native unavailable") },

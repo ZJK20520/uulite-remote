@@ -1225,9 +1225,13 @@ float4 ps_cas(float4 pos : SV_Position) : SV_Target {
             let mut rgb_vp_out_opt = None;
 
             if fmt == DXGI_FORMAT_NV12 {
-                // 1:1 native-resolution NV12 -> BGRA hardware color conversion (zero VP scaling blur).
+                // 1:1 native-resolution NV12 -> BGRA hardware color conversion (PLAYBACK_NORMAL +
+                // auto-processing disabled avoids Intel UHD driver filters adding ~15-20ms lag and
+                // tint shifts while keeping exact BT.601 color conversion).
                 let (vp_enum, vp, src_tex, src_view) =
-                    self.create_vp_and_input(w, h, w, h, DXGI_FORMAT_NV12, true)?;
+                    self.create_vp_and_input(w, h, w, h, DXGI_FORMAT_NV12, false)?;
+                self.video_context
+                    .VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
                 let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                     ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                     Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
@@ -1418,6 +1422,8 @@ float4 ps_cas(float4 pos : SV_Position) : SV_Target {
                 },
             };
             self.video_context
+                .VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
+            self.video_context
                 .VideoProcessorSetOutputBackgroundColor(&vp, false, &bg);
             self.video_context
                 .VideoProcessorSetOutputTargetRect(&vp, true, Some(&target_rect));
@@ -1454,19 +1460,11 @@ float4 ps_cas(float4 pos : SV_Position) : SV_Target {
             if nv12.len() < stride * (h as usize) * 3 / 2 {
                 bail!("short NV12 buffer");
             }
-            unsafe {
-                self.ensure_pipeline(w, h, DXGI_FORMAT_NV12)?;
-                let src_tex = self.src_tex.as_ref().unwrap();
-                self.context.UpdateSubresource(
-                    src_tex,
-                    0,
-                    None,
-                    nv12.as_ptr() as *const _,
-                    stride as u32,
-                    0,
-                );
-                self.blt_and_present()
-            }
+            // Convert planar NV12 -> BGRA rather than calling UpdateSubresource on DXGI_FORMAT_NV12,
+            // which is unsupported/broken on several WDDM drivers and can corrupt chroma (UV plane).
+            let mut bgra = Vec::new();
+            crate::mf_codec::nv12_to_bgra_strided(nv12, w as usize, h as usize, stride, &mut bgra);
+            self.present_bgra(&bgra, w, h)
         }
 
         pub fn present_bgra(&mut self, bgra: &[u8], width: u32, height: u32) -> Result<()> {

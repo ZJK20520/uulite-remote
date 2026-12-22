@@ -1449,9 +1449,9 @@ pub mod win_mf {
             if cw < 2 || ch < 2 {
                 bail!("invalid DXGI surface size {}x{}", desc.Width, desc.Height);
             }
-            if self.vram_ring.len() < 3 || self.vram_ring_size != (cw, ch) {
-                let mut ring = Vec::with_capacity(3);
-                for _ in 0..3 {
+            if self.vram_ring.len() < 4 || self.vram_ring_size != (cw, ch) {
+                let mut ring = Vec::with_capacity(4);
+                for _ in 0..4 {
                     ring.push(create_nv12_texture_compat(dev, cw, ch)?);
                 }
                 self.vram_ring = ring;

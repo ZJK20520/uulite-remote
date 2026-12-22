@@ -712,7 +712,7 @@
             <button class="pill" data-q="1">流畅</button>
             <button class="pill" data-q="2">均衡</button>
             <button class="pill" data-q="3">超清</button>
-            <button class="pill" data-q="4" title="切换到 TileJpeg，优先保留细小文字和彩色边缘">文字 4:4:4</button>
+            <button class="pill" data-q="4" title="保持硬解（H.264/HEVC）并自动开启强效锐化，避免 TileJpeg 卡死 P2P">文字优先</button>
           </div>
           <div class="pills" id="codecPills">
             <button class="pill" data-codec="auto">自动</button>
@@ -1029,9 +1029,11 @@ function syncUi() {
   compat.title = en ? "May use software encoding if hardware fails." : "硬编失败时尝试软编，可能增加 CPU 占用";
   document.getElementById("codecHelp").textContent = actual === "LZ4"
     ? (en ? "Lossless desktop · high bandwidth, up to 12 FPS. Avoid for games." : "无损桌面 · 高带宽，最高约 12 帧，不建议用于游戏。")
+    : Number(st.quality_mode) === 4 && actual !== "TileJpeg"
+      ? (en ? "Text priority · keeps HW codec + strong CAS sharpening (manual TileJpeg for 4:4:4)." : "文字优先 · 保持硬解 + 强效锐化（避免 P2P 卡顿；如需 4:4:4 可手动选择 TileJpeg）。")
     : actual === "TileJpeg" && Number(st.quality_mode) === 4
-      ? (en ? "4:4:4 text · JPEG compression. Match screen resolutions for sharper text." : "文字优先 · 4:4:4 仍有压缩。两端分辨率一致时小字更清楚。")
-      : (en ? "Text 4:4:4 switches to TileJpeg. LZ4 needs an updated host and a single LAN controller." : "文字 4:4:4 会切换到 TileJpeg。无损需新版被控端和局域网单人控制。");
+      ? (en ? "4:4:4 text · JPEG compression. Match screen resolutions for sharper text." : "文字优先 · TileJpeg 4:4:4 仍有压缩，公网打洞易占满带宽。")
+      : (en ? "Text priority keeps HW codec + strong CAS. LZ4 needs an updated host and a single LAN controller." : "文字优先会保持硬解并启用强效锐化。无损需新版被控端和局域网单人控制。");
   document.getElementById("codecMismatch").hidden = !mismatch;
   const retry = document.getElementById("codecRetry");
   const eligible = mismatch && pref === "h264" && actual === "TileJpeg" && !st.view_only;
@@ -1065,8 +1067,7 @@ function syncUi() {
     b.classList.toggle("on", Number(b.dataset.fps) === Number(st.target_fps));
   });
   document.querySelectorAll("#qualPills .pill").forEach(b => {
-    b.classList.toggle("on", Number(b.dataset.q) === Number(st.quality_mode)
-      && actual !== "LZ4" && (Number(b.dataset.q) !== 4 || actual === "TileJpeg"));
+    b.classList.toggle("on", Number(b.dataset.q) === Number(st.quality_mode) && actual !== "LZ4");
   });
   const sharpLv = Number(st.sharpness ?? 2);
   document.querySelectorAll("#sharpPills .pill").forEach(b => {
@@ -1482,7 +1483,7 @@ if (HUD_LANG === "en") {
     "流畅": "Smooth",
     "高清": "HD",
     "超清": "Ultra",
-    "文字 4:4:4": "Text 4:4:4",
+    "文字优先": "Text Priority",
     "原生分辨率": "Native",
     "超分锐化（1K↔2K 清晰增强）": "Super-Res Sharpening (CAS)",
     "关闭": "Off",

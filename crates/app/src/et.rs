@@ -375,9 +375,21 @@ fn sibling_exe(name: &str) -> String {
     name.to_string()
 }
 
-/// Parses `easytier-cli -v peer` JSON output to extract a peer's direct global unicast IPv6
-/// address (if an active direct IPv6 UDP P2P tunnel exists) so QUIC can bypass EasyTier's
-/// userspace `smoltcp` forwarder and double encryption.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DirectCandidates {
+    pub v4: Option<std::net::SocketAddr>,
+    pub v6: Option<std::net::SocketAddr>,
+}
+
+fn conn_lat_us(c: &serde_json::Value) -> u64 {
+    c.pointer("/stats/latency_us")
+        .and_then(|v| v.as_u64())
+        .filter(|&us| us > 0)
+        .unwrap_or(u64::MAX)
+}
+
+/// Parses `easytier-cli -v peer` JSON output to extract a peer's cleanest direct global unicast
+/// IPv6 address (skipping closed tunnels and tunnels with >= 15% loss).
 fn parse_peer_direct_ipv6(json_str: &str, overlay_port: u16, quic_port: u16) -> Option<std::net::SocketAddr> {
     if !(30001..=30254).contains(&overlay_port) {
         return None;
@@ -398,12 +410,11 @@ fn parse_peer_direct_ipv6(json_str: &str, overlay_port: u16, quic_port: u16) -> 
         let Some(conns) = entry.pointer("/peer/conns").and_then(|v| v.as_array()) else {
             continue;
         };
+        let mut best: Option<((bool, u8, u64), std::net::SocketAddr)> = None;
         for c in conns {
             if c.get("is_closed").and_then(|v| v.as_bool()).unwrap_or(false) {
                 continue;
             }
-            // Skip a direct IPv6 tunnel already exhibiting severe packet loss (>= 15%)
-            // so QUIC can prefer a cleaner IPv4 overlay/direct path instead.
             let loss_rate = c.get("loss_rate").and_then(|v| v.as_f64()).unwrap_or(0.0);
             if loss_rate >= 0.15 {
                 continue;
@@ -412,11 +423,11 @@ fn parse_peer_direct_ipv6(json_str: &str, overlay_port: u16, quic_port: u16) -> 
                 .pointer("/tunnel/remote_addr/url")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            // Expect format: `udp://[2001:db8:...]:11010` or `tcp://[2001:db8:...]:11010`
-            let Some(rest) = url
-                .strip_prefix("udp://[")
-                .or_else(|| url.strip_prefix("tcp://["))
-            else {
+            let (is_tcp, rest) = if let Some(r) = url.strip_prefix("udp://[") {
+                (0u8, r)
+            } else if let Some(r) = url.strip_prefix("tcp://[") {
+                (1u8, r)
+            } else {
                 continue;
             };
             let Some((ip_str, _)) = rest.split_once("]:") else {
@@ -425,12 +436,83 @@ fn parse_peer_direct_ipv6(json_str: &str, overlay_port: u16, quic_port: u16) -> 
             let Ok(v6) = ip_str.parse::<std::net::Ipv6Addr>() else {
                 continue;
             };
-            // Require global unicast IPv6 (`2000::/3`), excluding link-local / ULA / loopback.
             if !v6.is_loopback() && !v6.is_unspecified() && (v6.segments()[0] & 0xe000) == 0x2000 {
-                return Some(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                let score = (loss_rate >= 0.05, is_tcp, conn_lat_us(c));
+                let addr = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
                     v6, quic_port, 0, 0,
-                )));
+                ));
+                if best.as_ref().map(|b| score < b.0).unwrap_or(true) {
+                    best = Some((score, addr));
+                }
             }
+        }
+        if let Some((_, addr)) = best {
+            return Some(addr);
+        }
+    }
+    None
+}
+
+/// Parses `easytier-cli -v peer` JSON output to extract a peer's cleanest direct IPv4 address
+/// (skipping closed tunnels, loopback/unspecified/multicast, and tunnels with >= 15% loss).
+fn parse_peer_direct_ipv4(json_str: &str, overlay_port: u16, quic_port: u16) -> Option<std::net::SocketAddr> {
+    if !(30001..=30254).contains(&overlay_port) {
+        return None;
+    }
+    let want_octet = (overlay_port - 30000) as u32;
+    let items: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    let arr = items.as_array()?;
+    for entry in arr {
+        let Some(addr_u32) = entry
+            .pointer("/route/ipv4_addr/address/addr")
+            .and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        if (addr_u32 as u32 & 0xFF) != want_octet {
+            continue;
+        }
+        let Some(conns) = entry.pointer("/peer/conns").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let mut best: Option<((bool, u8, u64), std::net::SocketAddr)> = None;
+        for c in conns {
+            if c.get("is_closed").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let loss_rate = c.get("loss_rate").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if loss_rate >= 0.15 {
+                continue;
+            }
+            let url = c
+                .pointer("/tunnel/remote_addr/url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let (is_tcp, rest) = if let Some(r) = url.strip_prefix("udp://") {
+                (0u8, r)
+            } else if let Some(r) = url.strip_prefix("tcp://") {
+                (1u8, r)
+            } else {
+                continue;
+            };
+            if rest.starts_with('[') {
+                continue;
+            }
+            let Some((ip_str, _)) = rest.rsplit_once(':') else {
+                continue;
+            };
+            let Ok(v4) = ip_str.parse::<std::net::Ipv4Addr>() else {
+                continue;
+            };
+            if !v4.is_loopback() && !v4.is_unspecified() && !v4.is_multicast() {
+                let score = (loss_rate >= 0.05, is_tcp, conn_lat_us(c));
+                let addr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(v4, quic_port));
+                if best.as_ref().map(|b| score < b.0).unwrap_or(true) {
+                    best = Some((score, addr));
+                }
+            }
+        }
+        if let Some((_, addr)) = best {
+            return Some(addr);
         }
     }
     None
@@ -438,6 +520,7 @@ fn parse_peer_direct_ipv6(json_str: &str, overlay_port: u16, quic_port: u16) -> 
 
 /// Queries the local running `easytier-core` RPC (`127.0.0.1:15889`) for the peer's live
 /// direct global IPv6 address matching `overlay_port` (`127.0.0.1:300xx`).
+#[allow(dead_code)]
 pub fn lookup_peer_direct_ipv6(overlay_port: u16, quic_port: u16) -> Option<std::net::SocketAddr> {
     if !(30001..=30254).contains(&overlay_port) {
         return None;
@@ -464,9 +547,9 @@ pub fn lookup_peer_direct_ipv6(overlay_port: u16, quic_port: u16) -> Option<std:
 }
 
 /// A stalled RPC must not stall a session attempt. The child dies on timeout/cancellation.
-pub async fn probe_route(overlay_port: u16, quic_port: u16) -> (Option<std::net::SocketAddr>, Option<PeerTunnelInfo>) {
+pub async fn probe_route_candidates(overlay_port: u16, quic_port: u16) -> (DirectCandidates, Option<PeerTunnelInfo>) {
     let Some(octet) = overlay_port.checked_sub(30000).filter(|v| (1..=254).contains(v)) else {
-        return (None, None);
+        return (DirectCandidates::default(), None);
     };
     let mut cmd = tokio::process::Command::new(sibling_exe("easytier-cli.exe"));
     cmd.args(["-p", "127.0.0.1:15889", "-v", "peer"])
@@ -474,14 +557,23 @@ pub async fn probe_route(overlay_port: u16, quic_port: u16) -> (Option<std::net:
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
     let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(300), cmd.output()).await else {
-        return (None, None);
+        return (DirectCandidates::default(), None);
     };
     if !out.status.success() {
-        return (None, None);
+        return (DirectCandidates::default(), None);
     }
     let json = String::from_utf8_lossy(&out.stdout);
-    (parse_peer_direct_ipv6(&json, overlay_port, quic_port),
-     parse_peer_tunnels(&json).remove(&(octet as u8)))
+    let cands = DirectCandidates {
+        v4: parse_peer_direct_ipv4(&json, overlay_port, quic_port),
+        v6: parse_peer_direct_ipv6(&json, overlay_port, quic_port),
+    };
+    (cands, parse_peer_tunnels(&json).remove(&(octet as u8)))
+}
+
+/// A stalled RPC must not stall a session attempt. The child dies on timeout/cancellation.
+pub async fn probe_route(overlay_port: u16, quic_port: u16) -> (Option<std::net::SocketAddr>, Option<PeerTunnelInfo>) {
+    let (cands, tunnel) = probe_route_candidates(overlay_port, quic_port).await;
+    (cands.v6.or(cands.v4), tunnel)
 }
 
 /// Parses `easytier-cli -v peer` JSON output into a map of peer virtual-IP last octet (`1..=254`)
@@ -598,7 +690,27 @@ fn query_peer_tunnels(cli_path: &str, rpc_port: u16) -> Option<HashMap<u8, PeerT
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_peer_direct_ipv6, parse_peer_tunnels};
+    use super::{parse_peer_direct_ipv4, parse_peer_direct_ipv6, parse_peer_tunnels};
+
+    #[test]
+    fn test_parse_peer_direct_ipv4_prefers_clean_udp_and_skips_lossy() {
+        let sample = r#"[
+          {
+            "route": { "ipv4_addr": { "address": { "addr": 177217029 } }, "hostname": "DEMO-PC" },
+            "peer": {
+              "conns": [
+                { "is_closed": false, "loss_rate": 0.25, "tunnel": { "remote_addr": { "url": "udp://203.0.113.1:11010" } }, "stats": { "latency_us": 10000 } },
+                { "is_closed": false, "loss_rate": 0.0, "tunnel": { "remote_addr": { "url": "udp://127.0.0.1:11010" } }, "stats": { "latency_us": 1000 } },
+                { "is_closed": false, "loss_rate": 0.0, "tunnel": { "remote_addr": { "url": "tcp://203.0.113.2:11010" } }, "stats": { "latency_us": 12000 } },
+                { "is_closed": false, "loss_rate": 0.0, "tunnel": { "remote_addr": { "url": "udp://198.51.100.8:11010" } }, "stats": { "latency_us": 14000 } },
+                { "is_closed": false, "loss_rate": 0.0, "tunnel": { "remote_addr": { "url": "udp://[2001:db8::1]:11010" } }, "stats": { "latency_us": 8000 } }
+              ]
+            }
+          }
+        ]"#;
+        let found = parse_peer_direct_ipv4(sample, 30005, 48200).expect("should extract clean IPv4");
+        assert_eq!(found.to_string(), "198.51.100.8:48200");
+    }
 
     #[test]
     fn test_parse_peer_direct_ipv6_from_easytier_json() {
