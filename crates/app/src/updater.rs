@@ -166,6 +166,111 @@ fn confirm_and_launch(path: &Path, label: &str, asset: &Asset, silent: bool) -> 
     Ok(true)
 }
 
+#[cfg(windows)]
+fn spawn_silent_installer(path: &Path, log_path: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let args = [
+        "/VERYSILENT".to_string(),
+        "/SUPPRESSMSGBOXES".to_string(),
+        "/NORESTART".to_string(),
+        "/SP-".to_string(),
+        "/MERGETASKS=\"!resetconfig\"".to_string(),
+        format!("/LOG=\"{}\"", log_path.display()),
+    ];
+    let mut cmd = std::process::Command::new(path);
+    cmd.raw_arg(args.join(" "))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+    if cmd.spawn().is_ok() {
+        return Ok(());
+    }
+    let mut fallback = std::process::Command::new(path);
+    fallback
+        .raw_arg(args.join(" "))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    fallback.spawn().context("无法启动静默覆盖安装进程")?;
+    Ok(())
+}
+
+/// Checks GitHub `test-latest` pre-release and, when a newer build is verified by SHA-256,
+/// immediately spawns a detached silent overwrite installer (preserving config.json).
+/// Returns `Ok(Some(build_tag))` when an installer was launched, `Ok(None)` otherwise.
+pub(crate) async fn check_and_run_silent_test_update() -> Result<Option<String>> {
+    let api = format!("https://api.github.com/repos/{DEFAULT_UPDATE_REPO}/releases/tags/{TEST_TAG}");
+    let data = crate::service::fetch_github_release_json(&api, "UU-Lite-Test-AutoUpdater")
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let Some(remote_build) = parse_build_tag(data["body"].as_str().unwrap_or("")) else {
+        return Ok(None);
+    };
+    let Some(asset) = test_installer(&data, crate::APP_BUILD) else {
+        return Ok(None);
+    };
+
+    let state_dir = crate::service::default_config_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join("UULite")))
+        .unwrap_or_else(std::env::temp_dir);
+    let marker = state_dir.join("last_auto_update_build.txt");
+    if let Ok(prev) = std::fs::read_to_string(&marker) {
+        if prev.trim() == remote_build {
+            return Ok(None);
+        }
+    }
+
+    let base = state_dir.join("updates");
+    std::fs::create_dir_all(&base)?;
+    let dir = base.join(format!("{:032x}", rand::random::<u128>()));
+    std::fs::create_dir(&dir)?;
+    let path = dir.join(&asset.name);
+    let dl_res = download(&asset, &path, &|_| {}).await;
+    if let Err(err) = dl_res {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+        return Err(err);
+    }
+
+    // Re-verify on disk before executing silently.
+    {
+        let mut file = std::fs::File::open(&path)?;
+        let mut hasher = Sha256::new();
+        let size = std::io::copy(&mut file, &mut hasher)?;
+        if !asset.matches(size, &hex::encode(hasher.finalize())) {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_dir(&dir);
+            bail!("自动更新安装包校验失败，已取消");
+        }
+    }
+
+    let _ = std::fs::write(&marker, &remote_build);
+    #[cfg(windows)]
+    {
+        let log_path = state_dir.join("auto-update.log");
+        if let Err(err) = spawn_silent_installer(&path, &log_path) {
+            let _ = std::fs::remove_file(&marker);
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_dir(&dir);
+            return Err(err);
+        }
+        Ok(Some(remote_build))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+        Ok(None)
+    }
+}
+
 pub(crate) async fn run(tag: &str, channel: &str, progress: impl Fn(u8)) -> Result<bool> {
     let ch = normalize_channel(channel);
     let api = if ch == "test" {

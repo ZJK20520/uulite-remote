@@ -1386,25 +1386,53 @@ pub(crate) async fn fetch_github_release_json(api_url: &str, ua: &str) -> Result
 }
 
 fn update_channel_path() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("UULite")
+    default_config_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("UULite")
+        })
         .join("update_channel.txt")
 }
 
 pub(crate) fn read_update_channel() -> &'static str {
-    let raw = std::fs::read_to_string(update_channel_path()).unwrap_or_default();
+    let primary = std::fs::read_to_string(update_channel_path());
+    let raw = primary
+        .or_else(|_| {
+            let fb = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("UULite")
+                .join("update_channel.txt");
+            std::fs::read_to_string(fb)
+        })
+        .unwrap_or_default();
     crate::updater::normalize_channel(&raw)
 }
 
 pub(crate) fn write_update_channel(channel: &str) -> &'static str {
     let norm = crate::updater::normalize_channel(channel);
     let p = update_channel_path();
-    if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let wrote = p
+        .parent()
+        .map(std::fs::create_dir_all)
+        .transpose()
+        .and_then(|_| std::fs::write(&p, norm))
+        .is_ok();
+    if !wrote {
+        let fb = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("UULite")
+            .join("update_channel.txt");
+        if let Some(parent) = fb.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&fb, norm);
     }
-    let _ = std::fs::write(&p, norm);
     norm
 }
 
@@ -1701,9 +1729,54 @@ pub async fn run_daemon(
         active_sessions,
     };
     let host_shutdown = shutdown.clone();
+    let auto_update_st = st.clone();
+    let mut auto_update_shutdown = shutdown.clone();
     tokio::spawn(async move {
         if let Err(e) = run_host(host_cfg, host_shutdown).await {
             error!("QUIC host server exited: {e}");
+        }
+    });
+
+    // Test-branch only: automatically check GitHub `test-latest` pre-release and
+    // launch a SHA-256 verified silent overwrite install when the host is idle.
+    tokio::spawn(async move {
+        let mut first = true;
+        loop {
+            let wait = if first {
+                first = false;
+                Duration::from_secs(20)
+            } else {
+                Duration::from_secs(15 * 60)
+            };
+            tokio::select! {
+                _ = auto_update_shutdown.changed() => {
+                    if *auto_update_shutdown.borrow() { return; }
+                }
+                _ = tokio::time::sleep(wait) => {}
+            }
+            if read_update_channel() != "test" {
+                continue;
+            }
+            let idle = {
+                let s = auto_update_st.active_sessions.read().await;
+                s.controller.is_none() && s.watchers.is_empty()
+            };
+            if !idle {
+                continue;
+            }
+            match crate::updater::check_and_run_silent_test_update().await {
+                Ok(Some(build)) => {
+                    info!(
+                        "auto-update: launched silent overwrite install for test build {} (current={})",
+                        build,
+                        crate::APP_BUILD
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("auto-update: test check/install failed: {e}");
+                }
+            }
         }
     });
 
