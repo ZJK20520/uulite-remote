@@ -2149,6 +2149,7 @@ async fn handle_connection(
         let mut in_flight_wait_ms: u64 = 0;
         let mut in_flight = InFlightSeqWindow::default();
         let mut resync_since: Option<Instant> = None;
+        let mut last_timeout_idr: Option<Instant> = None;
         let mut silence = crate::link_health::RxSilence::new(
             conn_vid.stats().udp_rx.datagrams, Instant::now(),
         );
@@ -2196,7 +2197,12 @@ async fn handle_connection(
                                 // Advance capture credit only, never invent a receiver ACK.
                                 vid_acked_seq.fetch_max(seq, Ordering::Release);
                                 reliable_barrier_seq = 0;
-                                resync_since = Some(Instant::now());
+                                let idr_allowed = last_timeout_idr
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200));
+                                if idr_allowed {
+                                    last_timeout_idr = Some(Instant::now());
+                                    resync_since = Some(Instant::now());
+                                }
                                 if let Some(ref tx) = vid_abr_tx {
                                     let (permit, driver) = {
                                         let hub = vid_hub.state.lock().await;
@@ -2216,13 +2222,17 @@ async fn handle_connection(
                                             });
                                         }
                                     }
-                                    let _ = tx.send(ControlMsg::RequestKeyframe);
+                                    if idr_allowed {
+                                        let _ = tx.send(ControlMsg::RequestKeyframe);
+                                    }
                                     let _ = tx.send(ControlMsg::FrameAck { seq: permit });
-                                } else {
+                                } else if idr_allowed {
                                     vid_local_idr.store(true, Ordering::Release);
                                 }
-                                warn!("host video (sid={}): ACK timeout ({}ms, rtt={}ms severe={} rx_silent_ms={}), requesting fresh IDR",
-                                    vid_sid, deadline, rtt, severe, silent.as_millis());
+                                if idr_allowed {
+                                    warn!("host video (sid={}): ACK timeout ({}ms, rtt={}ms severe={} rx_silent_ms={}), requesting fresh IDR",
+                                        vid_sid, deadline, rtt, severe, silent.as_millis());
+                                }
                             }
                             break;
                         }

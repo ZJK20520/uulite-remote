@@ -725,6 +725,8 @@ mod win_cap {
         dxgi_next_retry: u64,
         dxgi_retry_backoff: u64,
         dxgi_consec_losses: u32,
+        dxgi_last_loss: Option<Instant>,
+        dxgi_loss_burst: u32,
         width: u32,
         height: u32,
         mem_dc: HDC,
@@ -767,6 +769,8 @@ mod win_cap {
                 dxgi_next_retry: 60,
                 dxgi_retry_backoff: 60,
                 dxgi_consec_losses: 0,
+                dxgi_last_loss: None,
+                dxgi_loss_burst: 0,
                 width: 0,
                 height: 0,
                 mem_dc: HDC::default(),
@@ -879,6 +883,13 @@ mod win_cap {
                         Ok(Some((w, h))) => {
                             self.dxgi_consec_losses = 0;
                             self.dxgi_retry_backoff = 60;
+                            if self
+                                .dxgi_last_loss
+                                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(10))
+                            {
+                                self.dxgi_loss_burst = 0;
+                                self.dxgi_last_loss = None;
+                            }
                             self.mon_x = dx.mon_x;
                             self.mon_y = dx.mon_y;
                             if is_frame_all_black(buf, w, h) {
@@ -918,7 +929,29 @@ mod win_cap {
                             // with DXGI_ERROR_ACCESS_LOST in an infinite 0-FPS livelock.
                             self.dxgi = None;
                             self.dxgi_consec_losses = self.dxgi_consec_losses.saturating_add(1);
-                            if self.dxgi_consec_losses <= 2 {
+                            let now = Instant::now();
+                            if self
+                                .dxgi_last_loss
+                                .is_some_and(|t| now.saturating_duration_since(t) <= std::time::Duration::from_secs(10))
+                            {
+                                self.dxgi_loss_burst = self.dxgi_loss_burst.saturating_add(1);
+                            } else {
+                                self.dxgi_loss_burst = 1;
+                            }
+                            self.dxgi_last_loss = Some(now);
+                            if self.dxgi_loss_burst >= 4 {
+                                // Repeatedly losing DXGI within 10s (e.g. virtual/headless drivers)
+                                // causes constant reinit thrash and log spam; stay on GDI longer.
+                                self.dxgi_retry_backoff = 900;
+                                self.dxgi_next_retry =
+                                    self.frame_count.wrapping_add(self.dxgi_retry_backoff);
+                                if self.dxgi_loss_burst == 4 || self.dxgi_loss_burst % 20 == 0 {
+                                    warn!(
+                                        "DXGI capture thrashing ({} losses within 10s: {e}), staying on GDI for {} frames",
+                                        self.dxgi_loss_burst, self.dxgi_retry_backoff
+                                    );
+                                }
+                            } else if self.dxgi_consec_losses <= 2 {
                                 warn!(
                                     "DXGI capture lost ({e}, attempt {}), reinitializing",
                                     self.dxgi_consec_losses

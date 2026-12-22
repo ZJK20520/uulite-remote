@@ -704,16 +704,30 @@ async fn handle_debug_logs(
         total_bytes = next_total;
     }
 
+    let safe_dev = sanitize_path_part(&dev_id, "dev");
     let folder = format!(
-        "{}-{}-{}",
-        utc_compact_now(),
-        sanitize_path_part(&dev_id, "dev"),
+        "latest-{}-{}",
+        safe_dev,
         sanitize_path_part(&header.host_name, "host")
     );
     let save_dir = base_dir.join(&folder);
+    let folder_keep = folder.clone();
     let file_count = files_to_write.len();
     let header_clone = header.clone();
     let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        std::fs::create_dir_all(&base_dir)?;
+        // Keep only the latest bundle per device_id so repeated uploads never fill disk.
+        if let Ok(rd) = std::fs::read_dir(&base_dir) {
+            let needle = format!("-{safe_dev}-");
+            for entry in rd.filter_map(Result::ok) {
+                let p = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if p.is_dir() && name != folder_keep && name.contains(&needle) {
+                    let _ = std::fs::remove_dir_all(p);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&save_dir);
         std::fs::create_dir_all(&save_dir)?;
         for (name, bytes) in files_to_write {
             std::fs::write(save_dir.join(name), &bytes)?;

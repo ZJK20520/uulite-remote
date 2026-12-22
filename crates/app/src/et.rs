@@ -402,6 +402,12 @@ fn parse_peer_direct_ipv6(json_str: &str, overlay_port: u16, quic_port: u16) -> 
             if c.get("is_closed").and_then(|v| v.as_bool()).unwrap_or(false) {
                 continue;
             }
+            // Skip a direct IPv6 tunnel already exhibiting severe packet loss (>= 15%)
+            // so QUIC can prefer a cleaner IPv4 overlay/direct path instead.
+            let loss_rate = c.get("loss_rate").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if loss_rate >= 0.15 {
+                continue;
+            }
             let url = c
                 .pointer("/tunnel/remote_addr/url")
                 .and_then(|v| v.as_str())
@@ -509,8 +515,9 @@ pub(crate) fn parse_peer_tunnels(json_str: &str) -> HashMap<u8, PeerTunnelInfo> 
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
 
-        // Rank: lower is better (prefer direct UDP6/UDP/QUIC over TCP6/TCP).
-        let mut best: Option<(u8, String, u32)> = None;
+        // Rank: lower is better. Treat IPv4 UDP and IPv6 UDP equally and prefer the path
+        // with lower measured packet loss (and lower RTT on ties) instead of hard-locking udp6.
+        let mut best: Option<((bool, u8, u32), String, u32)> = None;
         if let Some(conns) = entry.pointer("/peer/conns").and_then(|v| v.as_array()) {
             for c in conns {
                 if c.get("is_closed").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -526,14 +533,18 @@ pub(crate) fn parse_peer_tunnels(json_str: &str) -> HashMap<u8, PeerTunnelInfo> 
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let is_v6 = url.contains("://[");
+                let loss_bad = c
+                    .get("loss_rate")
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|r| r >= 0.10);
                 let (rank, label) = match (ttype.as_str(), is_v6) {
+                    ("udp", false) => (0u8, "udp".to_string()),
                     ("udp", true) => (0u8, "udp6".to_string()),
-                    ("udp", false) => (1u8, "udp".to_string()),
+                    ("quic", false) => (2u8, "quic".to_string()),
                     ("quic", true) => (2u8, "quic6".to_string()),
-                    ("quic", false) => (3u8, "quic".to_string()),
                     ("wg", _) => (4u8, "wg".to_string()),
+                    ("tcp", false) => (5u8, "tcp".to_string()),
                     ("tcp", true) => (5u8, "tcp6".to_string()),
-                    ("tcp", false) => (6u8, "tcp".to_string()),
                     ("", _) => continue,
                     (other, _) => (7u8, other.to_string()),
                 };
@@ -543,8 +554,9 @@ pub(crate) fn parse_peer_tunnels(json_str: &str) -> HashMap<u8, PeerTunnelInfo> 
                     .map(|us| ((us + 500) / 1000) as u32)
                     .filter(|&ms| ms > 0)
                     .unwrap_or(route_lat);
-                if best.as_ref().map(|b| rank < b.0).unwrap_or(true) {
-                    best = Some((rank, label, lat_ms));
+                let score = (loss_bad, rank, if lat_ms == 0 { u32::MAX } else { lat_ms });
+                if best.as_ref().map(|b| score < b.0).unwrap_or(true) {
+                    best = Some((score, label, lat_ms));
                 }
             }
         }

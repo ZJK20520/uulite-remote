@@ -120,22 +120,13 @@ fn collect_local_files() -> Vec<LocalLogFile> {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    // Only send active log files (skip .log.old) so bundles stay small and never starve sessions.
     candidates.push(("programdata-uulite.log".into(), cfg_dir.join("uulite.log"), MAX_FILE_BYTES));
-    candidates.push((
-        "programdata-uulite.log.old".into(),
-        cfg_dir.join("uulite.log.old"),
-        MAX_FILE_BYTES,
-    ));
 
     let local_base = local_data_base();
     candidates.push((
         "localappdata-uulite-client.log".into(),
         local_base.join("uulite-client.log"),
-        MAX_FILE_BYTES,
-    ));
-    candidates.push((
-        "localappdata-uulite-client.log.old".into(),
-        local_base.join("uulite-client.log.old"),
         MAX_FILE_BYTES,
     ));
 

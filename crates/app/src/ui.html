@@ -2254,6 +2254,13 @@ button:focus:not(:focus-visible),[tabindex]:focus:not(:focus-visible){outline:no
           <span class="update-box__status" id="aboutUpdateStatus">点击右侧按钮检测最新版本</span>
           <button class="btn-sm" id="aboutCheckUpdateBtn" data-i18n="立即检测">立即检测</button>
         </div>
+        <div style="display:flex;align-items:center;gap:8px;margin:6px 0 4px">
+          <label for="updateChannelSel" style="font-size:11.5px;color:var(--t3)">更新通道</label>
+          <select id="updateChannelSel" style="flex:1;height:26px;padding:0 6px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--t1);font-size:12px">
+            <option value="test" selected>测试版（test 分支自动构建）</option>
+            <option value="main">正式版（main 稳定发布）</option>
+          </select>
+        </div>
         <div class="update-box__meta" id="aboutUpdateMeta">GitHub Releases · ZJK20520/uulite-remote</div>
         <div class="update-box__notes hidden" id="aboutUpdateNotes"></div>
         <div class="update-box__actions">
@@ -2993,23 +3000,42 @@ function checkForUpdates(manual) {
   state.updateChecking = true;
   if (manual) state.updateBannerDismissed = false;
   renderUpdateUI();
-  sendIpc({ action: "check_update", enabled: Boolean(manual) });
+  const sel = $("updateChannelSel");
+  const ch = (sel && sel.value) || "test";
+  sendIpc({ action: "check_update", enabled: Boolean(manual), body: ch });
 }
 
 window.__onUpdateResult = function(res, manual) {
   state.updateChecking = false;
   state.updateInfo = res || { ok: false, error: "无响应" };
+  const sel = $("updateChannelSel");
+  if (sel && res && res.channel && (res.channel === "test" || res.channel === "main")) {
+    sel.value = res.channel;
+  }
   renderUpdateUI();
   if (!manual) return;
   if (!res || !res.ok) {
     toast((res && res.error) || "检测更新失败，请检查网络连接", "warn");
   } else if (res.has_update) {
-    const tag = res.tag_name || ("v" + res.latest_version);
+    const tag = res.channel === "test" && res.remote_build
+      ? `test (${res.remote_build})`
+      : (res.tag_name || ("v" + res.latest_version));
     toast(state.lang === "en" ? `New release ${tag} available` : `发现新版本 ${tag}，可在软件内更新`, "ok");
   } else {
-    toast(state.lang === "en" ? `Already on latest v${CLIENT_VER}` : `当前已是最新版本 v${CLIENT_VER}`, "ok");
+    const label = res.channel === "test" && res.current_build
+      ? `test (${res.current_build})`
+      : `v${CLIENT_VER}`;
+    toast(state.lang === "en" ? `Already on latest ${label}` : `当前已是最新版本 ${label}`, "ok");
   }
 };
+if ($("updateChannelSel")) {
+  $("updateChannelSel").onchange = (e) => {
+    const ch = e.target.value === "main" ? "main" : "test";
+    state.updateChecking = true;
+    renderUpdateUI();
+    sendIpc({ action: "set_update_channel", body: ch });
+  };
+}
 
 const brandVerBtn = $("brandVer");
 if (brandVerBtn) {
@@ -3038,7 +3064,8 @@ function startUpdate() {
   if (!info || state.updateChecking || state.updateProgress !== null) return;
   if (info.has_update && info.in_app) {
     window.__updateProgress(0, null);
-    sendIpc({action:"install_update",body:info.tag_name});
+    const ch = info.channel || (($("updateChannelSel") && $("updateChannelSel").value) || "test");
+    sendIpc({action:"install_update",body:ch + "|" + (info.tag_name || "")});
   } else {
     const url = info.download_url || info.release_url;
     if (url) sendIpc({action:"open_url",body:url});

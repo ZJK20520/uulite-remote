@@ -1,0 +1,78 @@
+name: Test Branch Pre-release (Windows)
+
+on:
+  push:
+    branches:
+      - test
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: test-prerelease
+  cancel-in-progress: true
+
+jobs:
+  build-test-installer:
+    name: Build & Publish test-latest Pre-release (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Install GNU host toolchain for EasyTier
+        run: rustup toolchain install 1.95-x86_64-pc-windows-gnu --profile minimal
+      - name: Ensure MinGW toolchain on PATH
+        shell: pwsh
+        run: |
+          foreach ($mingw in @('C:\msys64\ucrt64\bin', 'C:\msys64\mingw64\bin', 'C:\mingw64\bin')) {
+            if ((Test-Path "$mingw\gcc.exe") -and (Test-Path "$mingw\dlltool.exe")) {
+              "$mingw" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              Write-Host "Using MinGW toolchain: $mingw"
+              exit 0
+            }
+          }
+          throw "Missing x64 MinGW GCC and dlltool"
+      - name: Build, test & package Windows test installer
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File tools\package-v3.ps1 -Mode public
+          if ($LASTEXITCODE) { throw "Windows packaging failed" }
+          $src = Get-ChildItem out -Filter 'UULite-v*-Setup.exe' | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+          if (-not $src) { throw "Setup installer not found" }
+          New-Item -ItemType Directory -Force out\test-release | Out-Null
+          Copy-Item -LiteralPath $src.FullName -Destination out\test-release\UULite-test-Setup.exe -Force
+          Copy-Item -LiteralPath dist-v3\uu-relay-server.exe -Destination out\test-release\uu-relay-server-windows-x86_64.exe -Force
+          $tag = [DateTime]::UtcNow.AddHours(8).ToString('yyyyMMdd-HHmm')
+          "build=$tag" | Set-Content -LiteralPath out\test-release\BUILD.txt -Encoding ascii
+          $lines = Get-ChildItem out\test-release -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
+          }
+          $lines | Set-Content -LiteralPath out\test-release\SHA256SUMS.txt -Encoding ascii
+          "BUILD_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Publish rolling test-latest pre-release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sha = "${{ github.sha }}".Substring(0, 7)
+          $lines = @(
+            "**TEST 分支自动构建测试版（非正式发布版）**",
+            "",
+            "build=$($env:BUILD_TAG)",
+            "commit=$sha",
+            "",
+            "- 仅供受控测试排查，包含未脱敏全量日志互发（ULG1）及实验性改动。",
+            "- 正式稳定版请切换到 main 更新通道或前往 Latest Release。"
+          )
+          $bodyFile = Join-Path $env:TEMP 'test-release-notes.md'
+          $lines | Set-Content -LiteralPath $bodyFile -Encoding utf8
+          gh release view test-latest *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit test-latest --title "UU Lite Test ($env:BUILD_TAG / $sha)" --notes-file $bodyFile --prerelease --latest=false
+            gh release upload test-latest out\test-release\UULite-test-Setup.exe out\test-release\uu-relay-server-windows-x86_64.exe out\test-release\SHA256SUMS.txt --clobber
+          } else {
+            gh release create test-latest out\test-release\UULite-test-Setup.exe out\test-release\uu-relay-server-windows-x86_64.exe out\test-release\SHA256SUMS.txt --target test --title "UU Lite Test ($env:BUILD_TAG / $sha)" --notes-file $bodyFile --prerelease --latest=false
+          }

@@ -1151,11 +1151,15 @@ pub fn run(start_minimized: bool) -> Result<()> {
                     static BUSY: AtomicBool = AtomicBool::new(false);
                     if BUSY.swap(true, Ordering::AcqRel) { return; }
                     let px = proxy.clone();
-                    let tag = msg.body;
+                    let raw = msg.body;
+                    let (channel, tag) = raw
+                        .split_once('|')
+                        .map(|(c, t)| (c.to_string(), t.to_string()))
+                        .unwrap_or_else(|| (crate::service::read_update_channel().to_string(), raw));
                     std::thread::spawn(move || {
                         let result = tokio::runtime::Builder::new_current_thread()
                             .enable_all().build().map_err(anyhow::Error::from)
-                            .and_then(|rt| rt.block_on(crate::updater::run(&tag, |percent| {
+                            .and_then(|rt| rt.block_on(crate::updater::run(&tag, &channel, |percent| {
                                 let _ = px.send_event(UiEvent::UpdateProgress(percent, None));
                             })));
                         BUSY.store(false, Ordering::Release);
@@ -1167,15 +1171,43 @@ pub fn run(start_minimized: bool) -> Result<()> {
                         let _ = px.send_event(UiEvent::UpdateProgress(0, Some(status)));
                     });
                 }
-                "check_update" => {
+                "set_update_channel" => {
+                    let ch = crate::service::write_update_channel(&msg.body);
                     let px = proxy.clone();
-                    let manual = msg.enabled;
                     std::thread::spawn(move || {
                         let res = match tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()
                         {
-                            Ok(rt) => rt.block_on(crate::service::query_latest_github_release()),
+                            Ok(rt) => rt.block_on(crate::service::query_latest_github_release_for_channel(ch)),
+                            Err(e) => serde_json::json!({
+                                "ok": false,
+                                "channel": ch,
+                                "has_update": false,
+                                "current_version": crate::APP_VERSION,
+                                "error": format!("初始化检测更新线程失败: {e}"),
+                            }),
+                        };
+                        let _ = px.send_event(UiEvent::UpdateResult {
+                            json: res.to_string(),
+                            manual: true,
+                        });
+                    });
+                }
+                "check_update" => {
+                    let px = proxy.clone();
+                    let manual = msg.enabled;
+                    let ch = if msg.body.trim().is_empty() {
+                        crate::service::read_update_channel().to_string()
+                    } else {
+                        crate::updater::normalize_channel(&msg.body).to_string()
+                    };
+                    std::thread::spawn(move || {
+                        let res = match tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            Ok(rt) => rt.block_on(crate::service::query_latest_github_release_for_channel(&ch)),
                             Err(e) => serde_json::json!({
                                 "ok": false,
                                 "has_update": false,

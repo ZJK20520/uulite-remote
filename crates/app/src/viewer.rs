@@ -6331,6 +6331,9 @@ async fn quic_client_loop(
                 _ = stop.changed() => {}
                 _ = conn.closed() => {}
                 _ = tokio::time::sleep_until(first_frame_deadline) => {
+                    if *stop.borrow() || conn.close_reason().is_some() {
+                        return;
+                    }
                     let presented = presented_epoch.load(Ordering::Acquire);
                     let decoded = decoded.load(Ordering::Acquire);
                     let minimized = viewer_window.upgrade().is_some_and(|window| window.is_minimized());
@@ -6657,7 +6660,18 @@ async fn quic_client_loop(
                                 if !log_bundle_sent.swap(true, Ordering::AcqRel) {
                                     let conn_log = conn_dgram.clone();
                                     let proxy_log = dgram_proxy.clone();
+                                    let mut log_stop = audio_stop.clone();
                                     tokio::spawn(async move {
+                                        // Wait until the session stabilizes so log exchange never starves the first frame
+                                        // or amplifies rapid watchdog reconnect loops.
+                                        tokio::select! {
+                                            _ = log_stop.changed() => { return; }
+                                            _ = conn_log.closed() => { return; }
+                                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                                        }
+                                        if *log_stop.borrow() || conn_log.close_reason().is_some() {
+                                            return;
+                                        }
                                         match crate::log_bundle::exchange_viewer(&conn_log).await {
                                             Ok(saved) => {
                                                 let mb = saved.total_bytes as f64 / (1024.0 * 1024.0);
@@ -7009,7 +7023,7 @@ async fn quic_client_loop(
                                 age_ms,
                                 bt,
                                 ht.capture_fps,
-                            ) || (bt > 0 && age_ms >= 8_000 && awaiting_idr)
+                            ) || (bt > 0 && age_ms >= 14_000 && awaiting_idr)
                             {
                                 warn!(
                                     "viewer watchdog: link/video stalled (ctrl_age={}ms video_age={}ms hfps={:.1} awaiting_idr={}) on {}, triggering fast reconnect",

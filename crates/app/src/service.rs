@@ -1385,10 +1385,41 @@ pub(crate) async fn fetch_github_release_json(api_url: &str, ua: &str) -> Result
     Err(last_err)
 }
 
-/// Queries GitHub Releases (`releases/latest`) and returns structured update metadata.
-pub(crate) async fn query_latest_github_release() -> Value {
+fn update_channel_path() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("UULite")
+        .join("update_channel.txt")
+}
+
+pub(crate) fn read_update_channel() -> &'static str {
+    let raw = std::fs::read_to_string(update_channel_path()).unwrap_or_default();
+    crate::updater::normalize_channel(&raw)
+}
+
+pub(crate) fn write_update_channel(channel: &str) -> &'static str {
+    let norm = crate::updater::normalize_channel(channel);
+    let p = update_channel_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&p, norm);
+    norm
+}
+
+/// Queries GitHub Releases for the selected channel (`test` pre-release or `main` latest).
+pub(crate) async fn query_latest_github_release_for_channel(channel: &str) -> Value {
+    let ch = crate::updater::normalize_channel(channel);
     let repo = configured_update_repo();
-    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let api_url = if ch == "test" {
+        format!(
+            "https://api.github.com/repos/{repo}/releases/tags/{}",
+            crate::updater::TEST_TAG
+        )
+    } else {
+        format!("https://api.github.com/repos/{repo}/releases/latest")
+    };
     let fallback_release_url = format!("https://github.com/{repo}/releases");
     let ua = format!("UULite/{}", crate::APP_VERSION);
 
@@ -1397,8 +1428,10 @@ pub(crate) async fn query_latest_github_release() -> Value {
         Err(err) => {
             return json!({
                 "ok": false,
+                "channel": ch,
                 "has_update": false,
                 "current_version": crate::APP_VERSION,
+                "current_build": crate::APP_BUILD,
                 "release_url": fallback_release_url,
                 "error": err,
             });
@@ -1466,15 +1499,32 @@ pub(crate) async fn query_latest_github_release() -> Value {
         }
     }
 
-    let has_update = !latest_version.is_empty()
-        && compare_semver(crate::APP_VERSION, &latest_version);
+    let remote_build = if ch == "test" {
+        crate::updater::parse_build_tag(raw_body).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let has_update = if ch == "test" {
+        !remote_build.is_empty() && remote_build.as_str() > crate::APP_BUILD
+    } else {
+        !latest_version.is_empty() && compare_semver(crate::APP_VERSION, &latest_version)
+    };
+    let in_app = repo == DEFAULT_UPDATE_REPO
+        && if ch == "test" {
+            crate::updater::test_available(&data)
+        } else {
+            crate::updater::available(&data)
+        };
 
     json!({
         "ok": true,
+        "channel": ch,
         "has_update": has_update,
-        "in_app": repo == DEFAULT_UPDATE_REPO && crate::updater::available(&data),
+        "in_app": in_app,
         "current_version": crate::APP_VERSION,
-        "latest_version": latest_version,
+        "current_build": crate::APP_BUILD,
+        "remote_build": remote_build,
+        "latest_version": if ch == "test" && !remote_build.is_empty() { remote_build.clone() } else { latest_version },
         "tag_name": tag_name,
         "release_url": release_url,
         "download_url": download_url,
@@ -1485,6 +1535,10 @@ pub(crate) async fn query_latest_github_release() -> Value {
         "published_at": published_at,
         "notes": notes,
     })
+}
+
+pub(crate) async fn query_latest_github_release() -> Value {
+    query_latest_github_release_for_channel(read_update_channel()).await
 }
 
 async fn handle_check_update() -> Json<Value> {
